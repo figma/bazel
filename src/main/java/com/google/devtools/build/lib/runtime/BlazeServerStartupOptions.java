@@ -258,7 +258,8 @@ public abstract class BlazeServerStartupOptions extends OptionsBase {
       documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,
       effectTags = {OptionEffectTag.BAZEL_MONITORING},
       help =
-          "Hides the value of a client environment variable in the server log. The value is a"
+          "Hides the value of a client environment variable in the server log and build event"
+              + " protocol. The value is a"
               + " case-insensitive pattern for the variable name. '*' matches any characters and"
               + " may appear anywhere in the pattern, more than once if needed. 'FOO' hides only"
               + " 'FOO'; 'FOO*' also hides 'FOOBAR'; '*_SIGNER' hides 'MY_SIGNER'. May be"

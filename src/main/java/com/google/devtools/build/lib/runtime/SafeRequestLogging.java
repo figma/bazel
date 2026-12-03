@@ -84,6 +84,7 @@ public class SafeRequestLogging {
   public static ImmutableList<String> redactArguments(List<String> args) {
     ImmutableList.Builder<String> redactedArgs = ImmutableList.builder();
     Matcher credMatcher = CREDENTIAL_OPTIONS.matcher("");
+    Matcher envMatcher = suppressFromLog.matcher("");
     boolean redactNext = false;
     for (String arg : args) {
       if (redactNext) {
@@ -97,6 +98,8 @@ public class SafeRequestLogging {
       } else if (CREDENTIAL_OPTION_NAMES.contains(arg)) {
         redactedArgs.add(arg);
         redactNext = true;
+      } else if (envMatcher.reset(arg).lookingAt()) {
+        redactedArgs.add(envMatcher.group() + "__private_value_removed__");
       } else {
         redactedArgs.add(arg);
       }
@@ -115,22 +118,6 @@ public class SafeRequestLogging {
    * @return the filtered request to write to the log.
    */
   public static String getRequestLogString(List<String> requestStrings) {
-    StringBuilder buf = new StringBuilder();
-    buf.append('[');
-    String sep = "";
-    Matcher m = suppressFromLog.matcher("");
-    for (String s : redactArguments(requestStrings)) {
-      buf.append(sep);
-      m.reset(s);
-      if (m.lookingAt()) {
-        buf.append(m.group());
-        buf.append("__private_value_removed__");
-      } else {
-        buf.append(s);
-      }
-      sep = ", ";
-    }
-    buf.append(']');
-    return buf.toString();
+    return redactArguments(requestStrings).stream().collect(joining(", ", "[", "]"));
   }
 }
