@@ -198,6 +198,28 @@ public class SafeRequestLoggingTest {
   }
 
   @Test
+  public void testRedactArgumentsRedactsClientEnvForBuildEvents() {
+    SafeRequestLogging.setRedactedClientEnvNames(ImmutableList.of("AWS_*", "MY_SIGNER"));
+    assertThat(
+            SafeRequestLogging.redactArguments(
+                ImmutableList.of(
+                    "--client_env=FIGMA_CI_GITHUB_TOKEN=notprinted",
+                    "--client_env=AWS_ACCESS_KEY_ID=notprinted",
+                    "--client_env=my_signer=not=printed",
+                    "--client_env=MY_SIGNER_ID=visible",
+                    "--client_env=OTHER=AWS_visible",
+                    "--remote_header=Authorization=notprinted")))
+        .containsExactly(
+            "--client_env=FIGMA_CI_GITHUB_TOKEN=__private_value_removed__",
+            "--client_env=AWS_ACCESS_KEY_ID=__private_value_removed__",
+            "--client_env=my_signer=__private_value_removed__",
+            "--client_env=MY_SIGNER_ID=visible",
+            "--client_env=OTHER=AWS_visible",
+            "--remote_header=<REDACTED>")
+        .inOrder();
+  }
+
+  @Test
   public void setRedactedClientEnvNames_exactNameIsRedacted_wholeNameOnly() {
     SafeRequestLogging.setRedactedClientEnvNames(ImmutableList.of("MY_INTERNAL_SIGNER"));
     assertThat(

@@ -21,6 +21,22 @@ source "${CURRENT_DIR}/../integration_test_setup.sh" \
 
 add_to_bazelrc "build --experimental_build_event_upload_strategy=local"
 
+function test_client_env_redaction() {
+  local bep_file="${TEST_TMPDIR}/redacted-bep.json"
+  FIGMA_CI_GITHUB_TOKEN=token_value_notprinted \
+    AWS_ACCESS_KEY_ID=aws_value_notprinted \
+    MY_VISIBLE_VAR=visible_value_24680 \
+    bazel '--redact_client_env=AWS_*' build //pkg:somesourcefile \
+      --build_event_json_file="${bep_file}" > "$TEST_log" 2>&1 \
+      || fail "build failed"
+
+  assert_not_contains "token_value_notprinted" "${bep_file}"
+  assert_not_contains "aws_value_notprinted" "${bep_file}"
+  assert_contains "--client_env=FIGMA_CI_GITHUB_TOKEN=__private_value_removed__" "${bep_file}"
+  assert_contains "--client_env=AWS_ACCESS_KEY_ID=__private_value_removed__" "${bep_file}"
+  assert_contains "--client_env=MY_VISIBLE_VAR=visible_value_24680" "${bep_file}"
+}
+
 #### SETUP #############################################################
 
 set -e
