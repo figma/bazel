@@ -167,6 +167,7 @@ public class TestRunnerAction extends AbstractAction
   private final Collection<String> requiredClientEnvVariables;
 
   private final CancelConcurrentTests cancelConcurrentTests;
+  private final boolean parallelTestAttempt;
 
   private final boolean splitCoveragePostProcessing;
   private final NestedSet<Artifact> lcovMergerFilesToRun;
@@ -194,6 +195,7 @@ public class TestRunnerAction extends AbstractAction
    * @param shardNum The shard number. Must be 0 if totalShards == 0 (no sharding). Otherwise, must
    *     be >= 0 and < totalShards.
    * @param runNumber test run number
+   * @param parallelTestAttempt whether this action represents one attempt of a parallel group
    */
   TestRunnerAction(
       ActionOwner owner,
@@ -219,6 +221,7 @@ public class TestRunnerAction extends AbstractAction
       String workspaceName,
       @Nullable PathFragment shExecutable,
       CancelConcurrentTests cancelConcurrentTests,
+      boolean parallelTestAttempt,
       boolean splitCoveragePostProcessing,
       NestedSet<Artifact> lcovMergerFilesToRun,
       @Nullable String unrunnableReason) {
@@ -283,6 +286,7 @@ public class TestRunnerAction extends AbstractAction
             configuration.getTestActionEnvironment().getInheritedEnv(),
             this.extraTestEnv.getInheritedEnv());
     this.cancelConcurrentTests = cancelConcurrentTests;
+    this.parallelTestAttempt = parallelTestAttempt;
     this.splitCoveragePostProcessing = splitCoveragePostProcessing;
     this.lcovMergerFilesToRun = lcovMergerFilesToRun;
     this.unrunnableReason = unrunnableReason;
@@ -540,6 +544,9 @@ public class TestRunnerAction extends AbstractAction
     fp.addInt(executionSettings.getTotalShards());
     fp.addInt(runNumber);
     fp.addInt(executionSettings.getTotalRuns());
+    if (parallelTestAttempt) {
+      fp.addString("parallel test attempt");
+    }
     fp.addBoolean(configuration.isCodeCoverageEnabled());
     fp.addBoolean(testConfiguration.getZipUndeclaredTestOutputs());
     fp.addStringMap(getExecutionInfo());
@@ -554,11 +561,12 @@ public class TestRunnerAction extends AbstractAction
   public boolean executeUnconditionally() {
     // Note: isVolatile must return true if executeUnconditionally can ever return true
     // for this instance.
-    return executeUnconditionally(
-        testConfiguration.cacheTestResults(),
-        this::maybeReadCacheStatus,
-        testProperties.isExternal(),
-        executionSettings.getTotalRuns());
+    return parallelTestAttempt
+        || executeUnconditionally(
+            testConfiguration.cacheTestResults(),
+            this::maybeReadCacheStatus,
+            testProperties.isExternal(),
+            executionSettings.getTotalRuns());
   }
 
   @VisibleForTesting
@@ -652,10 +660,11 @@ public class TestRunnerAction extends AbstractAction
    * ourselves.
    */
   public boolean shouldAcceptCachedResult() {
-    return shouldAcceptCachedResult(
-        testConfiguration.cacheTestResults(),
-        testProperties.isExternal(),
-        executionSettings.getTotalRuns());
+    return !parallelTestAttempt
+        && shouldAcceptCachedResult(
+            testConfiguration.cacheTestResults(),
+            testProperties.isExternal(),
+            executionSettings.getTotalRuns());
   }
 
   @VisibleForTesting
@@ -753,7 +762,9 @@ public class TestRunnerAction extends AbstractAction
 
     // When we run test multiple times, set different TEST_RANDOM_SEED values for each run.
     // Don't override any previous setting.
-    if (executionSettings.getTotalRuns() > 1 && !env.containsKey("TEST_RANDOM_SEED")) {
+    if (!parallelTestAttempt
+        && executionSettings.getTotalRuns() > 1
+        && !env.containsKey("TEST_RANDOM_SEED")) {
       env.put("TEST_RANDOM_SEED", Integer.toString(getRunNumber() + 1));
     }
     // TODO(b/184206260): Actually set TEST_RANDOM_SEED with random seed.
@@ -1245,16 +1256,15 @@ public class TestRunnerAction extends AbstractAction
 
     while (true) {
       TestAttemptResult result = testRunnerSpawn.execute();
-      int actualMaxAttempts =
-          failedAttempts.isEmpty() ? testRunnerSpawn.getMaxAttempts(result) : maxAttempts;
-      Preconditions.checkState(actualMaxAttempts != 0);
-
       spawnResults.addAll(result.spawnResults());
       TestAttemptResult.Result testResult = result.result();
       if (testResult == cancelOnResult) {
         attemptGroup.cancelOthers();
       }
-      if (testResult != TestAttemptResult.Result.PASSED) {
+      if (!parallelTestAttempt && testResult != TestAttemptResult.Result.PASSED) {
+        int actualMaxAttempts =
+            failedAttempts.isEmpty() ? testRunnerSpawn.getMaxAttempts(result) : maxAttempts;
+        Preconditions.checkState(actualMaxAttempts != 0);
         TestRunnerSpawnAndMaxAttempts nextRunnerAndAttempts =
             computeNextRunnerAndMaxAttempts(
                 testResult,

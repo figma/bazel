@@ -21,7 +21,6 @@ import com.google.common.base.Verify;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
-import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.devtools.build.lib.actions.ActionExecutionContext;
 import com.google.devtools.build.lib.actions.ActionOwner;
@@ -29,12 +28,10 @@ import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.CommandLineExpansionException;
 import com.google.devtools.build.lib.actions.ExecException;
 import com.google.devtools.build.lib.actions.UserExecException;
-import com.google.devtools.build.lib.analysis.config.PerLabelOptions;
 import com.google.devtools.build.lib.analysis.config.RunUnder;
 import com.google.devtools.build.lib.analysis.config.RunUnder.CommandRunUnder;
 import com.google.devtools.build.lib.analysis.config.RunUnder.LabelRunUnder;
 import com.google.devtools.build.lib.analysis.test.TestRunnerAction.ResolvedPaths;
-import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.EventKind;
 import com.google.devtools.build.lib.exec.ExecutionOptions;
@@ -281,24 +278,9 @@ public abstract class TestStrategy implements TestActionContext {
    */
   @VisibleForTesting /* protected */
   public int getTestAttempts(TestRunnerAction action) {
-    Label testLabel = action.getOwner().getLabel();
-    FlakyTestAttempts attempts = getFlakyTestAttemptsForLabel(executionOptions, testLabel);
-    return attempts.getAttempts(action.getTestProperties().isFlaky());
-  }
-
-  @VisibleForTesting
-  static FlakyTestAttempts getFlakyTestAttemptsForLabel(ExecutionOptions options, Label label) {
-    // Check from the last provided, so that the last option provided takes precedence.
-    for (PerLabelOptions perLabelAttempts : Lists.reverse(options.getTestAttempts())) {
-      if (perLabelAttempts.isIncluded(label)) {
-        try {
-          return FlakyTestAttempts.parse(Iterables.getOnlyElement(perLabelAttempts.getOptions()));
-        } catch (com.google.devtools.common.options.OptionsParsingException e) {
-          throw new IllegalStateException("Invalid --flaky_test_attempts value", e);
-        }
-      }
-    }
-    return FlakyTestAttempts.DEFAULT;
+    return FlakyTestAttempts.forLabel(
+            executionOptions.getTestAttempts(), action.getOwner().getLabel())
+        .getAttempts(action.getTestProperties().isFlaky());
   }
 
   /*

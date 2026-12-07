@@ -665,6 +665,128 @@ EOF
   expect_log "FLAKY, failed in 1 out of 3"
 }
 
+function write_parallel_test_attempts_fixture() {
+  add_rules_shell "MODULE.bazel"
+  mkdir -p hedge
+  cat > hedge/BUILD <<'EOF'
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+sh_test(name = "overlap", srcs = ["test.sh"], args = ["overlap"])
+sh_test(name = "recover", srcs = ["test.sh"], args = ["recover"])
+sh_test(name = "fail", srcs = ["test.sh"], args = ["fail"])
+sh_test(name = "repeat", srcs = ["test.sh"], args = ["fail"])
+sh_test(name = "sharded", srcs = ["test.sh"], args = ["sharded"], shard_count = 2)
+EOF
+  cat > hedge/test.sh <<'EOF'
+#!/bin/sh
+set -eu
+echo "run=${TEST_RUN_NUMBER:-serial}"
+case "$1" in
+  overlap)
+    # The winner cannot pass until the other attempt has also started. The
+    # other attempt cannot exit normally, so the winner must cancel it.
+    touch "$HEDGE_DIR/started-$TEST_RUN_NUMBER"
+    if [ "$TEST_RUN_NUMBER" -eq 1 ]; then
+      until [ -e "$HEDGE_DIR/started-2" ]; do sleep 0.1; done
+    else
+      while true; do sleep 0.1; done
+    fi
+    ;;
+  recover)
+    # Under --jobs=1, the first attempt fails and the second passes regardless
+    # of which action was scheduled first.
+    if mkdir "$HEDGE_DIR/failed-once"; then exit 1; fi
+    ;;
+  fail)
+    exit 1
+    ;;
+  sharded)
+    touch "$TEST_SHARD_STATUS_FILE"
+    echo "shard=$TEST_SHARD_INDEX"
+    [ "$TEST_SHARD_INDEX" -eq 0 ]
+    ;;
+esac
+EOF
+  chmod +x hedge/test.sh
+}
+
+function test_parallel_test_attempts_overlap_and_cancel() {
+  write_parallel_test_attempts_fixture
+  local hedge_dir
+  hedge_dir=$(mktemp -d "${TEST_TMPDIR}/hedge.XXXXXXXX")
+
+  # The target has no flaky attribute; the last matching budget enables both
+  # attempts. The timeout bounds a failed barrier rather than measuring speed.
+  bazel test --experimental_test_attempt_strategy=parallel \
+      --flaky_test_attempts=1,2 --flaky_test_attempts=//hedge:overlap@2 \
+      --spawn_strategy=standalone --jobs=2 --local_test_jobs=2 \
+      --test_env=HEDGE_DIR="$hedge_dir" --test_timeout=30 \
+      //hedge:overlap &> "$TEST_log" || fail "expected overlapping attempts to pass"
+  [ -f "$hedge_dir/started-1" ] || fail "first attempt never started"
+  [ -f "$hedge_dir/started-2" ] || fail "second attempt never started"
+  expect_log "^CANCELLED: //hedge:overlap"
+  expect_log "//hedge:overlap .*PASSED"
+}
+
+function test_parallel_test_attempts_keeps_total_attempt_budget() {
+  write_parallel_test_attempts_fixture
+  local -r log_dir=bazel-testlogs/hedge/fail
+  local run run_dir
+
+  bazel test --flaky_test_attempts=2 //hedge:fail &> "$TEST_log" \
+      && fail "expected both serial attempts to fail"
+  grep -qx 'run=serial' "$log_dir/test.log" || fail "missing serial run"
+  [ -f "$log_dir/test_attempts/attempt_1.log" ] || fail "missing serial retry log"
+
+  bazel test --experimental_test_attempt_strategy=parallel --flaky_test_attempts=2 \
+      //hedge:fail &> "$TEST_log" && fail "expected both parallel attempts to fail"
+  expect_log "//hedge:fail .*FAILED"
+  for run in 1 2; do
+    run_dir="$log_dir/run_${run}_of_2"
+    grep -qx "run=$run" "$run_dir/test.log" || fail "missing output from run $run"
+    [ ! -d "$run_dir/test_attempts" ] || fail "parallel run $run retried serially"
+  done
+
+  # The same strategy flag does not fan out a target with a one-attempt budget.
+  bazel test --experimental_test_attempt_strategy=parallel --flaky_test_attempts=1,2 \
+      //hedge:fail &> "$TEST_log" && fail "expected the single attempt to fail"
+  grep -qx 'run=serial' "$log_dir/test.log" || fail "single attempt became a repeated run"
+  expect_log "//hedge:fail .*FAILED"
+
+  # Explicit repeats still get their original attempt budget per run.
+  bazel test --experimental_test_attempt_strategy=parallel --runs_per_test=2 \
+      --flaky_test_attempts=2 //hedge:repeat &> "$TEST_log" \
+      && fail "expected both explicit repeated runs to fail"
+  for run in 1 2; do
+    [ -f "bazel-testlogs/hedge/repeat/run_${run}_of_2/test_attempts/attempt_1.log" ] \
+        || fail "explicit run $run did not retain its serial retry"
+  done
+}
+
+function test_parallel_test_attempts_reports_observed_flake() {
+  write_parallel_test_attempts_fixture
+  local hedge_dir
+  hedge_dir=$(mktemp -d "${TEST_TMPDIR}/hedge.XXXXXXXX")
+
+  bazel test --experimental_test_attempt_strategy=parallel --flaky_test_attempts=2 \
+      --spawn_strategy=standalone --jobs=1 --test_env=HEDGE_DIR="$hedge_dir" \
+      //hedge:recover &> "$TEST_log" || fail "expected the second attempt to recover"
+  expect_log "FLAKY, failed in 1 out of 2"
+}
+
+function test_parallel_test_attempts_requires_pass_in_every_shard() {
+  write_parallel_test_attempts_fixture
+  local run log
+
+  bazel test --experimental_test_attempt_strategy=parallel --flaky_test_attempts=2 \
+      //hedge:sharded &> "$TEST_log" && fail "a passed shard must not hide a failed shard"
+  expect_log "//hedge:sharded .*FAILED"
+  for run in 1 2; do
+    log="bazel-testlogs/hedge/sharded/shard_2_of_2_run_${run}_of_2/test.log"
+    grep -qx 'shard=1' "$log" || fail "failed shard run $run was skipped"
+  done
+}
+
 # Tests that the test.xml is extracted from the sandbox correctly.
 function test_xml_is_present() {
   mkdir -p dir

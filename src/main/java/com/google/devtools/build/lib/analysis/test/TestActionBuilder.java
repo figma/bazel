@@ -48,6 +48,8 @@ import com.google.devtools.build.lib.cmdline.RepositoryMapping;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
+import com.google.devtools.build.lib.exec.FlakyTestAttempts;
+import com.google.devtools.build.lib.packages.TargetUtils;
 import com.google.devtools.build.lib.packages.TestTimeout;
 import com.google.devtools.build.lib.packages.Type;
 import com.google.devtools.build.lib.util.OS;
@@ -98,7 +100,8 @@ public final class TestActionBuilder {
     return new TestProvider.TestParams(
         0,
         0,
-        false,
+        /* runsDetectsFlakes= */ false,
+        /* parallelTestAttempts= */ false,
         TestTimeout.ETERNAL,
         "invalid",
         ImmutableList.of(),
@@ -276,6 +279,20 @@ public final class TestActionBuilder {
     TreeMap<String, String> coverageTestEnv = new TreeMap<>();
 
     int runsPerTest = getRunsPerTest(ruleContext);
+    // Explicit repeated runs retain their existing retry and flake-detection semantics.
+    boolean parallelTestAttempts = false;
+    if (testConfiguration.parallelTestAttempts()
+        && runsPerTest == 1
+        && !testConfiguration.runsPerTestDetectsFlakes()
+        && !config.isCodeCoverageEnabled()
+        && !TargetUtils.isExclusiveTestRule(ruleContext.getRule())
+        && !TargetUtils.isExclusiveIfLocalTestRule(ruleContext.getRule())) {
+      runsPerTest =
+          FlakyTestAttempts.forLabel(
+                  testConfiguration.parallelTestAttemptBudgets(), ruleContext.getLabel())
+              .getAttempts(testProperties.isFlaky());
+      parallelTestAttempts = runsPerTest > 1;
+    }
     int shardCount = getShardCount(ruleContext);
 
     NestedSet<Artifact> lcovMergerFilesToRun = NestedSetBuilder.emptySet(Order.STABLE_ORDER);
@@ -433,9 +450,11 @@ public final class TestActionBuilder {
             ruleContext.getPackageRelativeTreeArtifact(dir.getRelative("test.outputs"), root);
 
         CancelConcurrentTests cancelConcurrentTests =
-            testConfiguration.runsPerTestDetectsFlakes()
-                ? testConfiguration.cancelConcurrentTests()
-                : CancelConcurrentTests.NEVER;
+            parallelTestAttempts
+                ? CancelConcurrentTests.ON_PASSED
+                : testConfiguration.runsPerTestDetectsFlakes()
+                    ? testConfiguration.cancelConcurrentTests()
+                    : CancelConcurrentTests.NEVER;
 
         boolean splitCoveragePostProcessing = testConfiguration.splitCoveragePostProcessing();
         TestRunnerAction testRunnerAction =
@@ -465,6 +484,7 @@ public final class TestActionBuilder {
                         ruleContext.getConfiguration(), actionOwner.getExecutionPlatform())
                     : null,
                 cancelConcurrentTests,
+                parallelTestAttempts,
                 splitCoveragePostProcessing,
                 lcovMergerFilesToRun,
                 unrunnableReason);
@@ -496,7 +516,8 @@ public final class TestActionBuilder {
     return new TestParams(
         runsPerTest,
         shardCount,
-        testConfiguration.runsPerTestDetectsFlakes(),
+        testConfiguration.runsPerTestDetectsFlakes() || parallelTestAttempts,
+        parallelTestAttempts,
         TestTimeout.getTestTimeout(ruleContext.getRule()),
         ruleContext.getRule().getRuleClass(),
         ImmutableList.copyOf(results),

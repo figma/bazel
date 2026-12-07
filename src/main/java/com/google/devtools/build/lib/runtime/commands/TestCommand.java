@@ -34,6 +34,7 @@ import com.google.devtools.build.lib.buildtool.buildevent.TestingCompleteEvent;
 import com.google.devtools.build.lib.cmdline.RepositoryMapping;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.exec.ExecutionOptions;
+import com.google.devtools.build.lib.exec.ExecutionOptions.TestAttemptStrategy;
 import com.google.devtools.build.lib.exec.ExecutionOptions.TestOutputFormat;
 import com.google.devtools.build.lib.runtime.AggregatingTestListener;
 import com.google.devtools.build.lib.runtime.BlazeCommand;
@@ -104,7 +105,22 @@ public class TestCommand implements BlazeCommand {
 
   @Override
   public BlazeCommandResult exec(CommandEnvironment env, OptionsParsingResult options) {
-    TestOutputFormat testOutput = options.getOptions(ExecutionOptions.class).getTestOutput();
+    ExecutionOptions executionOptions = options.getOptions(ExecutionOptions.class);
+    TestOutputFormat testOutput = executionOptions.getTestOutput();
+    if (executionOptions.getTestAttemptStrategy() == TestAttemptStrategy.PARALLEL
+        && !executionOptions.allowsParallelTestAttempts()) {
+      String message =
+          "--experimental_test_attempt_strategy=parallel requires --test_keep_going and"
+              + " cannot be used with --test_strategy=exclusive or --test_output=streamed";
+      env.getReporter().handle(Event.error(message));
+      return BlazeCommandResult.failureDetail(
+          FailureDetail.newBuilder()
+              .setMessage(message)
+              .setCommand(
+                  FailureDetails.Command.newBuilder()
+                      .setCode(FailureDetails.Command.Code.OPTIONS_PARSE_FAILURE))
+              .build());
+    }
     if (testOutput == TestOutputFormat.STREAMED) {
       env.getReporter().handle(Event.warn(STREAMED_OUTPUT_WARNING));
     }
