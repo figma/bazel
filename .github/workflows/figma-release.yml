@@ -240,7 +240,7 @@ jobs:
               curl -fsSL -o /usr/local/bin/bazel \
                 https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64
               chmod +x /usr/local/bin/bazel
-              bazel test -c opt --incompatible_strict_action_env=true \
+              bazel test -c opt --keep_going --incompatible_strict_action_env=true \
                 --linkopt=-fuse-ld=lld --spawn_strategy=local --test_output=all \
                 //src/test/cpp:startup_options_test \
                 //src/test/cpp:bazel_startup_options_test \
