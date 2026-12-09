@@ -29,6 +29,11 @@
 #include <fcntl.h>
 #include <grpc/grpc.h>
 #include <grpc/support/time.h>
+#ifdef __linux__
+#include <signal.h>
+#include <unistd.h>
+#endif
+
 #include <grpcpp/channel.h>
 #include <grpcpp/client_context.h>
 #include <grpcpp/create_channel.h>
@@ -63,6 +68,8 @@
 #endif
 
 #include "src/main/cpp/archive_utils.h"
+#include "src/main/cpp/blaze_criu.h"
+#include "src/main/cpp/blaze_criu_client.h"
 #include "src/main/cpp/blaze_util.h"
 #include "src/main/cpp/blaze_util_platform.h"
 #include "src/main/cpp/option_processor.h"
@@ -222,6 +229,7 @@ class BlazeServer final {
   // call this when this object is in disconnected state. If it returns true,
   // this object will be in connected state.
   bool Connect();
+  const string& ConnectError() const { return connect_error_; }
 
   // Send the command line to the server and forward whatever it says to stdout
   // and stderr. Returns the desired exit code. Only call this when the server
@@ -237,6 +245,9 @@ class BlazeServer final {
   // Disconnects and kills an existing server. Only call this when this object
   // is in connected state.
   void KillRunningServer();
+
+  int Checkpoint(const string& install_key, bool stop,
+                 const std::function<bool()>& cancelled);
 
   // Cancel the currently running command. If there is no command currently
   // running, the result is unspecified. When called, this object must be in
@@ -261,10 +272,11 @@ class BlazeServer final {
     TERMINAL_SIZE_CHANGED
   };
 
-  std::unique_ptr<CommandServer::Stub> client_;
+  std::shared_ptr<CommandServer::Stub> client_;
   std::string request_cookie_;
   std::string response_cookie_;
   std::string command_id_;
+  std::string connect_error_;
 
   // protects command_id_ . Although we always set it before making the cancel
   // thread do something with it, the mutex is still useful because it provides
@@ -463,6 +475,16 @@ static vector<string> GetServerExeArgs(const blaze_util::Path &jvm_path,
   // Let the system decide whether to prefer IPv6
   result.push_back("-Djava.net.preferIPv6Addresses=system");
 
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+  // zstd-jni requests a versioned library name, so java.library.path cannot
+  // resolve the unversioned library packaged in the install base. Load that
+  // persistent file directly instead of extracting a temporary copy, which
+  // prevents rootless CRIU from checkpointing the server.
+  result.push_back("-DZstdNativePath=" +
+                   real_install_dir.GetRelative("libzstd-jni.so")
+                       .AsJvmArgument());
+#endif
+
 #if defined(_WIN32)
   // See and use more than 64 CPUs on Windows.
   // https://bugs.openjdk.org/browse/JDK-6942632
@@ -482,6 +504,10 @@ static vector<string> GetServerExeArgs(const blaze_util::Path &jvm_path,
 
   startup_options.AddJVMArgumentSuffix(real_install_dir, server_jar_path,
                                        &result);
+
+  if (CriuModeActive()) {
+    result.push_back("--criu");
+  }
 
   // JVM arguments are complete. Now pass in Blaze startup options.
   // Note that we always use the --flag=ARG form (instead of the --flag ARG
@@ -952,6 +978,12 @@ static void ConnectOrDie(const OptionProcessor &option_processor,
 static void EnsurePreviousServerProcessTerminated(
     const blaze_util::Path &server_dir, const StartupOptions &startup_options,
     LoggingInfo *logging_info) {
+  // A previous --criu server may own this base even if this client does not
+  // request --criu. Its PID file is local to its namespace, not a host PID.
+  if (KillNamespacedServer(server_dir)) {
+    logging_info->SetRestartReasonIfNotSet(SERVER_UNRESPONSIVE);
+    return;
+  }
   int server_pid = GetServerPid(server_dir);
   if (server_pid > 0) {
     if (VerifyServerProcess(server_pid, startup_options.output_base)) {
@@ -970,12 +1002,13 @@ static void EnsurePreviousServerProcessTerminated(
 
 // Starts up a new server and connects to it. Exits if it didn't work out.
 static void StartServerAndConnect(
-    const blaze_util::Path &server_exe, const vector<string> &server_exe_args,
-    const blaze_util::Path &server_dir, const WorkspaceLayout &workspace_layout,
-    const string &workspace, const OptionProcessor &option_processor,
-    const StartupOptions &startup_options, LoggingInfo *logging_info,
-    BlazeServer *server, const string &build_label,
-    StartupInterceptor *interceptor) {
+    const blaze_util::Path& server_exe, const vector<string>& server_exe_args,
+    const blaze_util::Path& server_dir, const WorkspaceLayout& workspace_layout,
+    const string& workspace, const OptionProcessor& option_processor,
+    const StartupOptions& startup_options, LoggingInfo* logging_info,
+    BlazeServer* server, const string& build_label,
+    StartupInterceptor* interceptor, const string& install_md5,
+    bool try_restore) {
   if (interceptor != nullptr) {
     interceptor->MaybeReroute(&startup_options, build_label);
   }
@@ -1000,11 +1033,6 @@ static void StartServerAndConnect(
   EnsurePreviousServerProcessTerminated(server_dir, startup_options,
                                         logging_info);
 
-  // cmdline file is used to validate the server running in this server_dir.
-  // There's no server running now so we're safe to unconditionally write this.
-  blaze_util::WriteFile(GetArgumentString(server_exe_args),
-                        server_dir.GetRelative("cmdline"));
-
   // Do this here instead of in the daemon so the user can see if it fails.
   GoToWorkspace(workspace_layout, workspace);
 
@@ -1013,15 +1041,47 @@ static void StartServerAndConnect(
   SetScheduling(startup_options.batch_cpu_scheduling,
                 startup_options.io_nice_level);
 
+  if (try_restore && CriuModeActive() &&
+      CriuCheckpointExists(startup_options.output_base, install_md5,
+                           server_exe_args)) {
+    if (CriuRestore(startup_options.output_base)) {
+      if (server->Connect()) return;
+      BAZEL_LOG(USER) << "criu: restored server is unreachable: "
+                      << server->ConnectError();
+      KillNamespacedServer(server_dir);
+    }
+    BAZEL_LOG(USER) << "criu: falling back to cold startup";
+  }
+
+  // A cold server will use these arguments. A restored server instead recovers
+  // its validated checkpoint-time cmdline; never relabel a snapshot with this
+  // client's JVM settings.
+  blaze_util::WriteFile(GetArgumentString(server_exe_args),
+                        server_dir.GetRelative("cmdline"));
+
   BAZEL_LOG(USER) << "Starting local " << startup_options.product_name
                   << " server (" << build_label << ")"
                   << " and connecting to it...";
   BlazeServerStartup *server_startup;
-  const int server_pid = ExecuteDaemon(
-      server_exe, server_exe_args, PrepareEnvironmentForJvm(),
-      server->ProcessInfo().jvm_log_file_,
-      server->ProcessInfo().jvm_log_file_append_, startup_options.install_base,
-      server_dir, startup_options, &server_startup);
+  int server_pid;
+  if (CriuModeActive()) {
+    // Start the server inside a fresh PID namespace under a persistent init, so
+    // its process tree has reproducible low PIDs that rootless CRIU can later
+    // checkpoint and restore. Returns the server's *host* pid (the function has
+    // already rewritten the on-disk identity so host clients can attach).
+    server_pid = ExecuteDaemonInNamespace(
+        server_exe, server_exe_args, PrepareEnvironmentForJvm(),
+        server->ProcessInfo().jvm_log_file_,
+        server->ProcessInfo().jvm_log_file_append_,
+        startup_options.install_base, server_dir, &server_startup);
+  } else {
+    server_pid = ExecuteDaemon(
+        server_exe, server_exe_args, PrepareEnvironmentForJvm(),
+        server->ProcessInfo().jvm_log_file_,
+        server->ProcessInfo().jvm_log_file_append_,
+        startup_options.install_base, server_dir, startup_options,
+        &server_startup);
+  }
 
   ConnectOrDie(option_processor, startup_options, server_pid, server_startup,
                server);
@@ -1234,20 +1294,25 @@ static void TerminalSizeChanged() { blaze_server->TerminalSizeChanged(); }
 // server's response back to the user. Does not return - exits via exit or
 // signal.
 static ATTRIBUTE_NORETURN void RunClientServerMode(
-    const blaze_util::Path &server_exe, const vector<string> &server_exe_args,
-    const blaze_util::Path &server_dir, const WorkspaceLayout &workspace_layout,
-    const string &workspace, const OptionProcessor &option_processor,
-    const StartupOptions &startup_options, LoggingInfo *logging_info,
+    const blaze_util::Path& server_exe, const vector<string>& server_exe_args,
+    const blaze_util::Path& server_dir, const WorkspaceLayout& workspace_layout,
+    const string& workspace, const OptionProcessor& option_processor,
+    const StartupOptions& startup_options, LoggingInfo* logging_info,
     const std::optional<DurationMillis> extract_data_duration,
     const std::optional<DurationMillis> command_wait_duration,
-    BlazeServer *server, StartupInterceptor *interceptor,
-    const string &build_label) {
+    BlazeServer* server, StartupInterceptor* interceptor,
+    const string& build_label, const string& install_md5) {
+  // A restored server can connect successfully yet fail the cwd check below
+  // (for example, the workspace was moved and recreated). Try a snapshot only
+  // once so that rejecting it leads to cold startup instead of a restore loop.
+  bool try_restore = true;
   while (true) {
     if (!server->Connected()) {
       StartServerAndConnect(server_exe, server_exe_args, server_dir,
                             workspace_layout, workspace, option_processor,
                             startup_options, logging_info, server, build_label,
-                            interceptor);
+                            interceptor, install_md5, try_restore);
+      try_restore = false;
     }
 
     // Check for the case when the workspace directory deleted and then gets
@@ -1321,6 +1386,64 @@ static string GetCanonicalCwd() {
         << "') failed: " << GetLastErrorString();
   }
   return result;
+}
+
+// Returns true if host_jvm_args already carries a -D<prefix...> property, so we
+// do not override a value the user set explicitly.
+static bool HasHostJvmProperty(const vector<string> &host_jvm_args,
+                               const string &property_prefix) {
+  for (const string &arg : host_jvm_args) {
+    if (arg.compare(0, property_prefix.size(), property_prefix) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// When CRIU mode is active, adjust startup options and environment so the
+// server we (re)start is checkpointable and never self-terminates:
+//   - --max_idle_secs=0: a warm, snapshot-worthy server must not idle out.
+//   - -Duser.home: the server runs as uid 0 inside the user namespace, so the
+//     JVM would otherwise resolve "~" to /root via getpwuid; pin it to the real
+//     home so bazel expands "~" (e.g. in a disk cache path) correctly.
+// Every native library the server maps is already packaged loose in the install
+// base and loaded from java.library.path (bazel's own libunix_jni via JniLoader,
+// and the third-party libs netty/zstd/async-profiler), so no native lib is
+// extracted to a /tmp file that rootless CRIU could not checkpoint; nothing
+// extra is needed here for that.
+// No-op unless CRIU mode is active. These mutations happen before RunLauncher,
+// so they flow into both the server JVM command line and the cmdline file used
+// to decide whether a running server's startup options still match.
+static void MaybeConfigureCriuMode(StartupOptions *startup_options) {
+  if (!CriuModeActive()) {
+    return;
+  }
+
+  if (startup_options->batch) {
+    BAZEL_DIE(blaze_exit_code::BAD_ARGV)
+        << "--criu requires a persistent server and cannot be used with --batch.";
+  }
+  string error;
+  if (!CriuPreflight(&error)) {
+    BAZEL_DIE(blaze_exit_code::LOCAL_ENVIRONMENTAL_ERROR) << error;
+  }
+  startup_options->max_idle_secs = 0;
+  startup_options->shutdown_on_low_sys_mem = false;
+  // Keep perf counters in heap memory instead of /tmp/hsperfdata_<user>/<pid>,
+  // which the JVM removes on exit and CRIU cannot reopen after a reboot.
+  if (!HasHostJvmProperty(startup_options->host_jvm_args,
+                          "-XX:+PerfDisableSharedMem") &&
+      !HasHostJvmProperty(startup_options->host_jvm_args,
+                          "-XX:-PerfDisableSharedMem")) {
+    startup_options->host_jvm_args.push_back("-XX:+PerfDisableSharedMem");
+  }
+
+  if (!HasHostJvmProperty(startup_options->host_jvm_args, "-Duser.home=")) {
+    const string home = GetEnv("HOME");
+    if (!home.empty()) {
+      startup_options->host_jvm_args.push_back("-Duser.home=" + home);
+    }
+  }
 }
 
 static void PrepareDirectories(StartupOptions *startup_options) {
@@ -1630,12 +1753,24 @@ static void RunLauncher(const string& self_path,
                  option_processor, startup_options, logging_info,
                  extract_data_duration, command_wait_duration, blaze_server);
   } else {
-    RunClientServerMode(
-        server_exe, server_exe_args, server_dir, workspace_layout, workspace,
-        option_processor, startup_options, logging_info, extract_data_duration,
-        command_wait_duration, blaze_server, interceptor, build_label);
+    RunClientServerMode(server_exe, server_exe_args, server_dir,
+                        workspace_layout, workspace, option_processor,
+                        startup_options, logging_info, extract_data_duration,
+                        command_wait_duration, blaze_server, interceptor,
+                        build_label, install_md5);
   }
 }
+
+#ifdef __linux__
+static volatile sig_atomic_t checkpoint_signal = 0;
+static volatile sig_atomic_t checkpoint_preparing = 1;
+static void CheckpointSignal(int signal) {
+  checkpoint_signal = signal;
+  // No checkpoint lease/RPC exists yet. Exit promptly even if output-base lock
+  // acquisition or the initial Ping is blocked; the OS releases client locks.
+  if (checkpoint_preparing) _exit(blaze_exit_code::INTERRUPTED);
+}
+#endif
 
 int Main(int argc, const char *const *argv, WorkspaceLayout *workspace_layout,
          OptionProcessor *option_processor, StartupInterceptor *interceptor,
@@ -1702,6 +1837,9 @@ int Main(int argc, const char *const *argv, WorkspaceLayout *workspace_layout,
                     max_import_depth);
   StartupOptions *startup_options = option_processor->GetParsedStartupOptions();
   startup_options->MaybeLogStartupOptionWarnings();
+#ifdef __linux__
+  SetCriuModeActive(startup_options->criu);
+#endif
 
   if (startup_options->client_debug) {
     SetDebugLog(blaze_util::LOGGINGDETAIL_DEBUG);
@@ -1743,6 +1881,43 @@ int Main(int argc, const char *const *argv, WorkspaceLayout *workspace_layout,
       install_md5, workspace, IsServerMode(option_processor->GetCommand()));
 
   PrepareDirectories(startup_options);
+
+  if (option_processor->GetCommand() == "checkpoint") {
+    if (!CriuModeActive() || startup_options->batch) {
+      BAZEL_LOG(USER) << "The 'checkpoint' command requires --criu and a "
+                         "persistent server.";
+      return blaze_exit_code::BAD_ARGV;
+    }
+    bool stop = true;
+    for (const string& arg : option_processor->GetExplicitCommandArguments()) {
+      if (arg == "--leave_running" || arg == "--leave_running=true") {
+        stop = false;
+      } else if (arg == "--noleave_running" || arg == "--leave_running=false") {
+        stop = true;
+      } else {
+        BAZEL_LOG(USER) << "Unknown argument to 'checkpoint': " << arg
+                        << " (accepts --[no]leave_running).";
+        return blaze_exit_code::BAD_ARGV;
+      }
+    }
+    MaybeConfigureCriuMode(startup_options);
+#ifdef __linux__
+    checkpoint_signal = 0;
+    checkpoint_preparing = 1;
+    struct sigaction action = {}, old_int, old_term;
+    action.sa_handler = CheckpointSignal;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, &old_int);
+    sigaction(SIGTERM, &action, &old_term);
+    blaze_server = new BlazeServer(*startup_options, command_extension_adder);
+    int result = blaze_server->Checkpoint(
+        install_md5, stop, [] { return checkpoint_signal != 0; });
+    sigaction(SIGINT, &old_int, nullptr);
+    sigaction(SIGTERM, &old_term, nullptr);
+    return result;
+#endif
+  }
+  MaybeConfigureCriuMode(startup_options);
 
   RunLauncher(self_path, archive_contents, install_md5, *startup_options,
               *option_processor, *workspace_layout, workspace, build_label,
@@ -1791,9 +1966,16 @@ bool BlazeServer::TryConnect(CommandServer::Stub *client) {
                   << connect_timeout_secs_ << " secs)...";
   grpc::Status status = client->Ping(&context, request, &response);
 
-  if (!status.ok() || response.cookie() != response_cookie_) {
+  if (!status.ok()) {
+    connect_error_ = "gRPC ping failed (" +
+                     std::to_string(status.error_code()) +
+                     "): " + status.error_message();
     BAZEL_LOG(INFO) << "Connection to server failed: (" << status.error_code()
                     << ") " << status.error_message().c_str() << "\n";
+    return false;
+  }
+  if (response.cookie() != response_cookie_) {
+    connect_error_ = "gRPC ping response cookie mismatch";
     return false;
   }
 
@@ -1802,14 +1984,19 @@ bool BlazeServer::TryConnect(CommandServer::Stub *client) {
 
 bool BlazeServer::Connect() {
   assert(!Connected());
+  connect_error_.clear();
 
   blaze_util::Path server_dir = output_base_.GetRelative("server");
 
   command_server::ServerInfo server_info;
   std::string bytes;
   if (!blaze_util::ReadFile(server_dir.GetRelative("server_info.rawproto"),
-                            &bytes) ||
-      !server_info.ParseFromString(bytes)) {
+                            &bytes)) {
+    connect_error_ = "cannot read server_info.rawproto";
+    return false;
+  }
+  if (!server_info.ParseFromString(bytes)) {
+    connect_error_ = "cannot parse server_info.rawproto";
     return false;
   }
 
@@ -1822,6 +2009,7 @@ bool BlazeServer::Connect() {
   if (port.compare(0, ipv4_prefix.size(), ipv4_prefix) &&
       port.compare(0, ipv6_prefix_1.size(), ipv6_prefix_1) &&
       port.compare(0, ipv6_prefix_2.size(), ipv6_prefix_2)) {
+    connect_error_ = "server address is not localhost: " + port;
     return false;
   }
 
@@ -1829,11 +2017,14 @@ bool BlazeServer::Connect() {
   response_cookie_ = server_info.response_cookie();
 
   const pid_t server_pid = server_info.pid();
-  if (server_pid < 0) {
+  if (server_pid <= 0) {
+    connect_error_ = "invalid server PID: " + std::to_string(server_pid);
     return false;
   }
 
   if (!VerifyServerProcess(server_pid, output_base_)) {
+    connect_error_ = "host PID/start-time validation failed for PID " +
+                     std::to_string(server_pid);
     return false;
   }
 
@@ -1853,6 +2044,38 @@ bool BlazeServer::Connect() {
   this->client_ = std::move(client);
   process_info_.server_pid_ = server_pid;
   return true;
+}
+
+int BlazeServer::Checkpoint(const string& install_key, bool stop,
+                            const std::function<bool()>& cancelled) {
+  AcquireLocks();
+  int result;
+  blaze_util::Path running_install;
+  // Do not silently start or checkpoint a normal server in the same base.
+  if (!blaze_util::PathExists(
+          output_base_.GetRelative("server/server.init_host_pid")) ||
+      !Connect()) {
+    BAZEL_LOG(USER) << "criu: no --criu server is running; start one first";
+    result = blaze_exit_code::LOCAL_ENVIRONMENTAL_ERROR;
+  } else if (!blaze_util::ReadDirectorySymlink(
+                 output_base_.GetRelative("install"), &running_install) ||
+             !blaze_util::ArePathsEquivalent(running_install, install_base_)) {
+    BAZEL_LOG(USER) << "criu: server uses another installation; restart it "
+                       "before checkpointing";
+    result = blaze_exit_code::LOCAL_ENVIRONMENTAL_ERROR;
+  } else {
+#ifdef __linux__
+    checkpoint_preparing = 0;
+#endif
+    result = CoordinateCheckpoint(
+        client_, request_cookie_, response_cookie_, output_base_,
+        [&] {
+          return CriuCheckpoint(output_base_, install_key, stop, cancelled);
+        },
+        cancelled);
+  }
+  ReleaseLocks();
+  return result;
 }
 
 // Cancellation works as follows:
@@ -2069,6 +2292,7 @@ void BlazeServer::KillRunningServer() {
     }
     KillServerProcess(process_info_.server_pid_, output_base_);
   }
+  KillNamespacedServer(output_base_.GetRelative("server"));
 }
 
 unsigned int BlazeServer::Communicate(
@@ -2208,6 +2432,7 @@ unsigned int BlazeServer::Communicate(
                                        TerminationReason::kShutdownRequest)) {
       KillServerProcess(process_info_.server_pid_, output_base_);
     }
+    KillNamespacedServer(output_base_.GetRelative("server"));
   }
 
   SendAction(CancelThreadAction::JOIN);
