@@ -378,41 +378,56 @@ bool WriteIntFile(const char* path, int value) {
   return ok;
 }
 
-// Creates and binds the init's checkpoint control socket at `path`, returning a
-// listening fd or -1. The socket lives on the shared output_base mount, so a
-// host-side launcher (CriuCheckpoint) can connect even though it cannot enter
-// the namespace. Fork-safe: socket/bind/listen + a manual path copy.
-int MakeControlSocket(const char* path) {
-  struct sockaddr_un addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sun_family = AF_UNIX;
-  if (strlen(path) >= sizeof(addr.sun_path)) {
-    // A pathologically long output_base; skip control serving rather than
-    // truncate to a wrong path. Checkpoints will be unavailable for this base.
-    errno = ENAMETOOLONG;
-    ChildPerror("control socket path too long");
-    return -1;
+// Address the same filesystem socket through an open directory when its full
+// path does not fit in sun_path. Each side uses its own /proc and descriptor,
+// so this also works between the init's private /proc and the host launcher.
+class ControlSocketAddress {
+ public:
+  ControlSocketAddress() = default;
+  ControlSocketAddress(const ControlSocketAddress&) = delete;
+  ControlSocketAddress& operator=(const ControlSocketAddress&) = delete;
+  ~ControlSocketAddress() {
+    if (directory_fd_ >= 0) close(directory_fd_);
   }
-  strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
-  // A stale socket inode from a previous init would make bind() fail.
-  unlink(path);
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) {
-    ChildPerror("control socket()");
-    return -1;
+
+  bool SetPath(const char* path) {
+    const size_t size = strlen(path);
+    if (size < sizeof(address.sun_path)) {
+      memcpy(address.sun_path, path, size + 1);
+      return true;
+    }
+
+    const char* slash = strrchr(path, '/');
+    char directory[PATH_MAX];
+    if (slash == nullptr ||
+        static_cast<size_t>(slash - path) >= sizeof(directory)) {
+      errno = ENAMETOOLONG;
+      return false;
+    }
+    const size_t directory_size = slash - path;
+    memcpy(directory, path, directory_size);
+    directory[directory_size] = '\0';
+    directory_fd_ = open(directory, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (directory_fd_ < 0) return false;
+
+    int length = snprintf(address.sun_path, sizeof(address.sun_path),
+                          "/proc/self/fd/%d/%s", directory_fd_, slash + 1);
+    if (length < 0 || static_cast<size_t>(length) >= sizeof(address.sun_path)) {
+      errno = ENAMETOOLONG;
+      return false;
+    }
+    return true;
   }
-  if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
-    ChildPerror("control bind()");
-    close(fd);
-    return -1;
+
+  const struct sockaddr* socket_address() const {
+    return reinterpret_cast<const struct sockaddr*>(&address);
   }
-  if (chmod(path, 0600) != 0 || listen(fd, 8) != 0) {
-    ChildPerror("control listen()");
-    close(fd);
-    return -1;
-  }
-  return fd;
-}
+
+  struct sockaddr_un address = {AF_UNIX, {}};
+
+ private:
+  int directory_fd_ = -1;
+};
 
 // Runs `criu dump` against the namespaced server, from inside the namespace
 // (where the init holds CAP_CHECKPOINT_RESTORE over its own user namespace and
@@ -626,7 +641,7 @@ bool HandleControlConn(const InitControl* ctl, int conn) {
   int sfd = signalfd(-1, &chld_mask, SFD_NONBLOCK | SFD_CLOEXEC);
 
   int lfd = (ctl != nullptr && ctl->sock_path[0] != '\0')
-                ? MakeControlSocket(ctl->sock_path)
+                ? criu_internal::ListenOnControlSocket(ctl->sock_path)
                 : -1;
 
   // The init also clears a checkpoint park before a future restore resumes
@@ -1425,6 +1440,32 @@ bool criu_internal::PrepareRestore(const blaze_util::Path& output_base,
   return true;
 }
 
+int criu_internal::ListenOnControlSocket(const char* path) {
+  ControlSocketAddress endpoint;
+  if (!endpoint.SetPath(path)) {
+    ChildPerror("control socket path");
+    return -1;
+  }
+  // A stale socket inode from a previous init would make bind() fail.
+  unlink(endpoint.address.sun_path);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    ChildPerror("control socket()");
+    return -1;
+  }
+  if (bind(fd, endpoint.socket_address(), sizeof(endpoint.address)) != 0) {
+    ChildPerror("control bind()");
+    close(fd);
+    return -1;
+  }
+  if (chmod(endpoint.address.sun_path, 0600) != 0 || listen(fd, 8) != 0) {
+    ChildPerror("control listen()");
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
 bool criu_internal::HandleCheckpointRequest(const InitControl& paths,
                                             int connection) {
   return HandleControlConn(&paths, connection);
@@ -1764,21 +1805,21 @@ int CriuCheckpoint(const blaze_util::Path& output_base,
     return blaze_exit_code::LOCAL_ENVIRONMENTAL_ERROR;
   }
   string path = ControlSocketPath(output_base).AsNativePath();
-  struct sockaddr_un addr = {};
-  addr.sun_family = AF_UNIX;
-  if (path.size() >= sizeof(addr.sun_path)) {
-    BAZEL_LOG(USER) << "criu: control socket path is too long: " << path;
-    return blaze_exit_code::LOCAL_ENVIRONMENTAL_ERROR;
-  }
-  memcpy(addr.sun_path, path.c_str(), path.size() + 1);
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-  if (fd < 0) return blaze_exit_code::LOCAL_ENVIRONMENTAL_ERROR;
-  int connected =
-      connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
-  if (connected < 0 && errno != EINPROGRESS) {
-    close(fd);
-    BAZEL_LOG(USER) << "criu: no namespaced init at " << path;
-    return blaze_exit_code::LOCAL_ENVIRONMENTAL_ERROR;
+  int fd;
+  {
+    ControlSocketAddress endpoint;
+    if (!endpoint.SetPath(path.c_str())) {
+      BAZEL_LOG(USER) << "criu: could not use control socket path: " << path;
+      return blaze_exit_code::LOCAL_ENVIRONMENTAL_ERROR;
+    }
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return blaze_exit_code::LOCAL_ENVIRONMENTAL_ERROR;
+    if (connect(fd, endpoint.socket_address(), sizeof(endpoint.address)) < 0 &&
+        errno != EINPROGRESS) {
+      close(fd);
+      BAZEL_LOG(USER) << "criu: no namespaced init at " << path;
+      return blaze_exit_code::LOCAL_ENVIRONMENTAL_ERROR;
+    }
   }
   struct pollfd ready = {fd, POLLOUT, 0};
   if (poll(&ready, 1, 1000) <= 0) {

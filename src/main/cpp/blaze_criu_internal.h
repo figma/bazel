@@ -59,6 +59,9 @@ std::vector<std::string> RestoreArgs(const std::string& binary,
                                      const blaze_util::Path& images,
                                      CriuFeatures features);
 
+// Bind and listen on an owner-only checkpoint socket in the shared output base.
+int ListenOnControlSocket(const char* path);
+
 // Serve one connected Unix control socket from init. Returns whether a
 // successful dump requested teardown. Uses only syscalls and stack storage.
 bool HandleCheckpointRequest(const InitControl& paths, int connection);

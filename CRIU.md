@@ -108,8 +108,9 @@ that acquires the lock late cannot leave the server parked.
 The init listens on `$OB/bazel-criu.sock` (owner access only). The launcher asks
 it to run `criu dump` inside the user, PID, and mount namespaces, using
 `--unprivileged`, `--tcp-close`, `--file-locks`, and `--leave-running`. On the
-stop path init tears down the namespace after acknowledging success. Keep the
-output-base path short enough for Linux's 108-byte Unix socket address limit.
+stop path init tears down the namespace after acknowledging success. When the
+full socket path exceeds Linux's Unix socket address limit, each side resolves
+the same socket through a file descriptor for the output base.
 
 Images and `dump.log` are written under `$OB/criu`, along with the
 namespace-local `ns-pid`, a connection-metadata snapshot, NUL-separated

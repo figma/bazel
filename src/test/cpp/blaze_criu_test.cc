@@ -84,8 +84,10 @@ TEST_F(CriuModeTest, ExecutableDirectoryIsNotACriuBinary) {
 // can prohibit independently of user/PID namespace creation.
 class NamespaceTeardownTest : public ::testing::Test {
 protected:
-  void SetUp() override {
-    std::string pattern = "/tmp/criu-identity-XXXXXX";
+  void SetUp() override { SetUpOutputBase("/tmp/criu-identity-"); }
+
+  void SetUpOutputBase(const std::string& prefix) {
+    std::string pattern = prefix + "XXXXXX";
     std::vector<char> name(pattern.begin(), pattern.end());
     name.push_back(0);
     ASSERT_NE(mkdtemp(name.data()), nullptr);
@@ -253,7 +255,11 @@ TEST_F(NamespaceTeardownTest, MalformedRecordDoesNotFallBackToLocalPid) {
 class CheckpointControlTest : public NamespaceTeardownTest {
  protected:
   void SetUp() override {
-    NamespaceTeardownTest::SetUp();
+    SetUpCheckpoint("/tmp/criu-identity-");
+  }
+
+  void SetUpCheckpoint(const std::string& prefix) {
+    ASSERT_NO_FATAL_FAILURE(SetUpOutputBase(prefix));
     images_ = output_base_.GetRelative("criu");
     ASSERT_TRUE(blaze_util::MakeDirectories(images_, 0700));
     binary_ = output_base_.GetRelative("fake-criu");
@@ -282,17 +288,9 @@ class CheckpointControlTest : public NamespaceTeardownTest {
   }
 
   void StartControl(bool compress = false) {
-    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    ASSERT_GE(listener, 0);
-    struct sockaddr_un addr = {};
-    addr.sun_family = AF_UNIX;
     auto socket_path = ControlSocketPath(output_base_).AsNativePath();
-    ASSERT_LT(socket_path.size(), sizeof(addr.sun_path));
-    memcpy(addr.sun_path, socket_path.c_str(), socket_path.size() + 1);
-    ASSERT_EQ(
-        bind(listener, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)),
-        0);
-    ASSERT_EQ(listen(listener, 1), 0);
+    int listener = criu_internal::ListenOnControlSocket(socket_path.c_str());
+    ASSERT_GE(listener, 0);
     std::string pid_file =
         server_dir_.GetRelative("server.pid.txt").AsNativePath();
     std::string ns_pid = images_.GetRelative("ns-pid").AsNativePath();
@@ -341,6 +339,27 @@ class CheckpointControlTest : public NamespaceTeardownTest {
   std::string serialized_args_;
   int control_ = -1;
 };
+
+class LongOutputBaseCheckpointControlTest : public CheckpointControlTest {
+ protected:
+  void SetUp() override {
+    SetUpCheckpoint("/tmp/criu-" + std::string(120, 'x') + "-");
+  }
+};
+
+TEST_F(LongOutputBaseCheckpointControlTest, ConnectsToOwnerOnlySocket) {
+  const auto socket_path = ControlSocketPath(output_base_).AsNativePath();
+  struct sockaddr_un address = {};
+  ASSERT_GE(socket_path.size(), sizeof(address.sun_path));
+  ASSERT_NO_FATAL_FAILURE(StartControl());
+  struct stat socket_stat = {};
+  ASSERT_EQ(lstat(socket_path.c_str(), &socket_stat), 0);
+  EXPECT_TRUE(S_ISSOCK(socket_stat.st_mode));
+  EXPECT_EQ(socket_stat.st_mode & 0777, 0600);
+  ASSERT_EQ(CriuCheckpoint(output_base_, "key", false, [] { return false; }),
+            0);
+  ExpectControlExit(false);
+}
 
 TEST_F(CheckpointControlTest, LeaveRunningRecordsMetadataAndDumpFlags) {
   StartControl();
