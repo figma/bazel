@@ -9,22 +9,25 @@
 # -----------------------------------------------------------------------------
 # Cutting a release
 # -----------------------------------------------------------------------------
-# This workflow lives on the default branch (master) ONLY so it shows up under
-# Actions > "Figma Bazel Release" > "Run workflow" in the GitHub UI. It builds
-# whatever `ref` you point it at, so the file itself never changes between
-# releases. There is exactly ONE input:
+# Run this workflow from Actions > "Figma Bazel Release" > "Run workflow".
+# It builds and uploads workflow artifacts by default. Set `publish` after
+# review, using the workflow on the default branch (master).
 #
 #   ref   The fork branch (or tag/commit) to build. By convention this is named
 #         `<upstream-version>-figma`, e.g. `8.6.0-figma`.
+#   upstream_tag   The upstream tag to verify against and use as host Bazel.
+#                  Defaults to the base version.
+#   source_sha     Optional full commit SHA. Build-only runs can use it to test
+#                  a pushed candidate descending from `ref`. Publish runs use
+#                  it to verify that `ref` still resolves to the reviewed SHA.
+#   publish        Set to true to attest and publish. Defaults to false.
 #
 # Everything else is computed — there is no human-chosen version string to get
 # wrong:
 #
 #   * upstream base version  = `ref` with `-figma...` stripped, e.g. `8.6.0`.
-#       This is the host Bazel used to build (see USE_BAZEL_VERSION below), and
-#       the `setup` job asserts that `ref` actually descends from the upstream
-#       `<base>` tag — so a branch mislabeled `8.6.0-figma` that was really cut
-#       from 8.5.0 fails fast instead of producing a wrongly-named release.
+#       The `setup` job asserts that the selected source descends from the
+#       upstream tag, which also selects the host Bazel.
 #
 #   * fork build counter     = max existing `<base>-figmaN` release + 1.
 #       The `setup` job lists existing releases and auto-increments, so re-cuts
@@ -104,6 +107,15 @@ on:
         required: false
         type: string
         default: ""
+      source_sha:
+        description: "Optional full source commit SHA. Build-only runs can build a pushed descendant of ref. Publishing requires the SHA to match ref."
+        required: false
+        type: string
+        default: ""
+      publish:
+        description: "Attest and publish a GitHub release from the master workflow. Leave unchecked to build and verify artifacts only."
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -129,9 +141,35 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_REF: ${{ inputs.ref }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          ref='${{ inputs.ref }}'
+          ref="$SOURCE_REF"
+
+          if [[ "$PUBLISH" == true && "$GITHUB_REF" != refs/heads/master ]]; then
+            echo "::error::Publishing requires the workflow on master."
+            exit 1
+          fi
+          if [[ -n "$SOURCE_SHA" ]]; then
+            if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::source_sha must be a full lowercase Git commit SHA."
+              exit 1
+            fi
+            if [[ "$SOURCE_SHA" != "$(git rev-parse HEAD)" ]]; then
+              if [[ "$PUBLISH" == true ]]; then
+                echo "::error::ref '$ref' no longer points to the reviewed source SHA $SOURCE_SHA."
+                exit 1
+              fi
+              if ! git merge-base --is-ancestor HEAD "$SOURCE_SHA"; then
+                echo "::error::source_sha must be a pushed commit descending from ref '$ref'."
+                exit 1
+              fi
+              git checkout --detach "$SOURCE_SHA"
+            fi
+          fi
 
           # 1. Derive the upstream base version from the fork branch name.
           base="${ref%%-figma*}"
@@ -145,10 +183,7 @@ jobs:
           fi
 
           # 2. Sanity check: the ref must actually descend from upstream <base>.
-          upstream_tag='${{ inputs.upstream_tag }}'
-          if [ -z "$upstream_tag" ]; then
-            upstream_tag="$base"
-          fi
+          upstream_tag="${UPSTREAM_TAG:-$base}"
           git remote add upstream https://github.com/bazelbuild/bazel.git 2>/dev/null || true
           git fetch --no-tags upstream "refs/tags/${upstream_tag}:refs/tags/upstream-${base}"
           if ! git merge-base --is-ancestor "upstream-${base}" HEAD; then
@@ -166,9 +201,8 @@ jobs:
           esc_base="$(printf '%s' "$base" | sed 's/\./\\./g')"
           max="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 \
                    --json tagName --jq '.[].tagName' \
-                 | grep -E "^${esc_base}-figma[0-9]+$" \
-                 | sed -E 's/.*-figma//' \
-                 | sort -n | tail -1 || true)"
+                 | sed -nE "s/^${esc_base}-figma([0-9]+)$/\1/p" \
+                 | sort -n | tail -1)"
           next=$(( ${max:-0} + 1 ))
           version="${base}-figma${next}"
 
@@ -263,6 +297,27 @@ jobs:
               chmod -R a+rwX /workspace/dist
             '
           ls -l dist
+
+      - name: Verify CRIU support in both Linux packages
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          probe_root="$(mktemp -d)"
+          trap 'rm -rf "$probe_root"' EXIT
+          # Exercise native option parsing and checkpoint dispatch without a
+          # JVM or a runner configured for unprivileged checkpoint/restore.
+          for binary in "dist/bazel-${VERSION}-linux-${ARCH}" "dist/bazel_nojdk-${VERSION}-linux-${ARCH}"; do
+            status=0
+            output="$("$binary" --ignore_all_rc_files --output_user_root="$probe_root" \
+              --batch --criu checkpoint 2>&1)" || status=$?
+            if [[ "$status" -ne 2 || "$output" != *"The 'checkpoint' command requires --criu and a persistent server."* ]]; then
+              echo "::error::$binary did not recognize --criu and the checkpoint command (exit $status)"
+              printf '%s\n' "$output"
+              exit 1
+            fi
+          done
 
       - name: Upload artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -368,6 +423,7 @@ jobs:
 
   release:
     name: Publish GitHub release
+    if: inputs.publish && github.ref == 'refs/heads/master'
     needs: [setup, build-linux, build-darwin]
     runs-on: ubuntu-22.04
     permissions:
@@ -405,12 +461,13 @@ jobs:
           VERSION: ${{ needs.setup.outputs.version }}
           BASE_VERSION: ${{ needs.setup.outputs.base_version }}
           UPSTREAM_TAG: ${{ needs.setup.outputs.upstream_tag }}
+          SOURCE_REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
           label="$VERSION"
           base="$BASE_VERSION"
           upstream_tag="$UPSTREAM_TAG"
-          ref='${{ inputs.ref }}'
+          ref="$SOURCE_REF"
 
           # Fetch the upstream tag so we can describe drift from upstream.
           git remote add upstream https://github.com/bazelbuild/bazel.git 2>/dev/null || true
