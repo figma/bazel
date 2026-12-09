@@ -289,15 +289,17 @@ jobs:
           }
           trap 'run_bazel shutdown' EXIT
           run_bazel build --experimental_build_event_upload_strategy=local \
-            --build_event_json_file="$probe_root/bep.json" //:marker.txt
+            --build_event_json_file="$probe_root/bep.json" \
+            --build_event_text_file="$probe_root/bep.txt" //:marker.txt
           server_log="$(run_bazel info server_log)"
-          python3 - "$server_log" "$probe_root/bep.json" <<'PY'
+          python3 - "$server_log" "$probe_root/bep.json" "$probe_root/bep.txt" <<'PY'
           import json
           from pathlib import Path
           import sys
 
           server_log = Path(sys.argv[1]).read_text()
           events = [json.loads(line) for line in Path(sys.argv[2]).read_text().splitlines()]
+          text_events = Path(sys.argv[3]).read_text()
           event_args = {
               argument
               for event in events
@@ -310,8 +312,10 @@ jobs:
           }
           for secret in ('redaction_default_4983', 'redaction_explicit_9876'):
               assert secret not in server_log, 'Dummy credential present in server log'
-              assert secret not in json.dumps(events), 'Dummy credential present in BEP'
+              assert secret not in json.dumps(events), 'Dummy credential present in JSON BEP'
+              assert secret not in text_events, 'Dummy credential present in text BEP'
           assert all(argument in server_log for argument in expected), 'Missing server-log arguments'
-          assert expected <= event_args, f'Missing BEP arguments: {sorted(expected - event_args)}'
+          assert expected <= event_args, f'Missing JSON BEP arguments: {sorted(expected - event_args)}'
+          assert all(argument in text_events for argument in expected), 'Missing text BEP arguments'
           print('Server log and BEP redaction both passed.')
           PY
