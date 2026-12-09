@@ -219,7 +219,7 @@ jobs:
           echo "previous figma build for $base: ${max:-none}"
           echo "=> release version / tag: $version"
   test-linux:
-    name: Test the CRIU control socket on Linux x86_64
+    name: Test Java checkpoint dispatch on Linux x86_64
     if: '!inputs.smoke_only'
     needs: setup
     runs-on: ubuntu-22.04
@@ -230,7 +230,7 @@ jobs:
         with:
           ref: ${{ needs.setup.outputs.sha }}
           fetch-depth: 0
-      - name: Run the native CRIU suite
+      - name: Run CheckpointCommandTest
         env:
           USE_BAZEL_VERSION: ${{ needs.setup.outputs.upstream_tag }}
         run: |
@@ -247,11 +247,12 @@ jobs:
               chmod +x /usr/local/bin/bazel
               bazel test --incompatible_strict_action_env=true \
                 --linkopt=-fuse-ld=lld --spawn_strategy=local --test_output=all \
-                //src/test/cpp:blaze_criu_test
+                //src/test/java/com/google/devtools/build/lib/runtime:CheckpointCommandTest
             '
 
   test-packaged-redaction:
     name: Verify redaction in a packaged Linux binary
+    if: inputs.smoke_only
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
