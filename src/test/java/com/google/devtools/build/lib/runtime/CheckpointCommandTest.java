@@ -14,13 +14,13 @@
 package com.google.devtools.build.lib.runtime;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.devtools.build.lib.bazel.BazelServices.BAZEL_SERVICES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
-import com.google.devtools.build.lib.compress.CompressionServiceImpl;
 import com.google.devtools.build.lib.runtime.CommandDispatcher.UiVerbosity;
 import com.google.devtools.build.lib.runtime.commands.CheckpointCommand;
 import com.google.devtools.build.lib.runtime.proto.InvocationPolicyOuterClass.InvocationPolicy;
@@ -81,14 +81,17 @@ public final class CheckpointCommandTest {
             scratch.dir("install_base"), scratch.dir("output_base"), scratch.dir("user_root"));
     startup = OptionsParser.builder().optionsClasses(BlazeServerStartupOptions.class).build();
     startup.parse("--criu");
-    BlazeRuntime runtime =
+    BlazeRuntime.Builder builder =
         new BlazeRuntime.Builder()
             .setFileSystem(scratch.getFileSystem())
             .setServerDirectories(directories)
             .setProductName("bazel")
-            .setStartupOptionsProvider(startup)
-            .addBlazeService(new CompressionServiceImpl())
-            .build();
+            .setStartupOptionsProvider(startup);
+    for (var service : BAZEL_SERVICES) {
+      service.globalInit(startup, BAZEL_SERVICES);
+      builder.addBlazeService(service);
+    }
+    BlazeRuntime runtime = builder.build();
     runtime.initWorkspace(
         new BlazeDirectories(directories, scratch.dir("workspace"), "bazel"), null);
     runtime.overrideCommands(ImmutableList.of(new CheckpointCommand(), new WorkCommand()));
