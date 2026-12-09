@@ -20,6 +20,7 @@ import static org.junit.Assert.assertThrows;
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
+import com.google.devtools.build.lib.compress.CompressionServiceImpl;
 import com.google.devtools.build.lib.runtime.CommandDispatcher.UiVerbosity;
 import com.google.devtools.build.lib.runtime.commands.CheckpointCommand;
 import com.google.devtools.build.lib.runtime.proto.InvocationPolicyOuterClass.InvocationPolicy;
@@ -86,6 +87,7 @@ public final class CheckpointCommandTest {
             .setServerDirectories(directories)
             .setProductName("bazel")
             .setStartupOptionsProvider(startup)
+            .addBlazeService(new CompressionServiceImpl())
             .build();
     runtime.initWorkspace(
         new BlazeDirectories(directories, scratch.dir("workspace"), "bazel"), null);
@@ -99,8 +101,12 @@ public final class CheckpointCommandTest {
   @After
   public void tearDown() throws Exception {
     workFinished.countDown();
-    request.delete();
-    if (sentinel.exists() && !sentinel.isDirectory()) sentinel.delete();
+    if (request != null) {
+      request.delete();
+    }
+    if (sentinel != null && sentinel.exists() && !sentinel.isDirectory()) {
+      sentinel.delete();
+    }
     executor.shutdownNow();
     assertThat(executor.awaitTermination(10, SECONDS)).isTrue();
   }
