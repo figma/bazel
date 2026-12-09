@@ -115,6 +115,10 @@ on:
         description: "Attest and publish a GitHub release from the master workflow. Leave unchecked to build and verify artifacts only."
         type: boolean
         default: false
+      smoke_only:
+        description: "Run only the packaged redaction smoke."
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -216,6 +220,7 @@ jobs:
           echo "=> release version / tag: $version"
   test-linux:
     name: Test the CRIU control socket on Linux x86_64
+    if: '!inputs.smoke_only'
     needs: setup
     runs-on: ubuntu-22.04
     timeout-minutes: 120
@@ -286,18 +291,27 @@ jobs:
           run_bazel build --experimental_build_event_upload_strategy=local \
             --build_event_json_file="$probe_root/bep.json" //:marker.txt
           server_log="$(run_bazel info server_log)"
-          for log in "$server_log" "$probe_root/bep.json"; do
-            echo "Checking $(basename "$log")"
-            if grep -Eq 'redaction_default_4983|redaction_explicit_9876' "$log"; then
-              echo "::error::A dummy credential was present in $log"
-              exit 1
-            fi
-            for argument in 'FIGMA_CI_GITHUB_TOKEN=__private_value_removed__' \
-              'FIGMA_SMOKE_PRIVATE_VALUE=__private_value_removed__' 'FIGMA_SMOKE_VISIBLE=redaction_visible_6293'; do
-              if ! grep -qF -- "--client_env=$argument" "$log"; then
-                echo "::error::Expected client environment argument was absent from $(basename "$log"): ${argument%%=*}"
-                exit 1
-              fi
-            done
-          done
-          echo 'Server log and BEP redaction both passed.'
+          python3 - "$server_log" "$probe_root/bep.json" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          server_log = Path(sys.argv[1]).read_text()
+          events = [json.loads(line) for line in Path(sys.argv[2]).read_text().splitlines()]
+          event_args = {
+              argument
+              for event in events
+              for argument in event.get('unstructuredCommandLine', {}).get('args', [])
+          }
+          expected = {
+              '--client_env=FIGMA_CI_GITHUB_TOKEN=__private_value_removed__',
+              '--client_env=FIGMA_SMOKE_PRIVATE_VALUE=__private_value_removed__',
+              '--client_env=FIGMA_SMOKE_VISIBLE=redaction_visible_6293',
+          }
+          for secret in ('redaction_default_4983', 'redaction_explicit_9876'):
+              assert secret not in server_log, 'Dummy credential present in server log'
+              assert secret not in json.dumps(events), 'Dummy credential present in BEP'
+          assert all(argument in server_log for argument in expected), 'Missing server-log arguments'
+          assert expected <= event_args, f'Missing BEP arguments: {sorted(expected - event_args)}'
+          print('Server log and BEP redaction both passed.')
+          PY
