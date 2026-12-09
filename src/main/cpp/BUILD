@@ -11,6 +11,7 @@ package(
 cc_library(
     name = "blaze_util",
     srcs = [
+        "blaze_criu.cc",
         "blaze_util.cc",
         "server_process_info.h",
         "startup_options.h",
@@ -37,6 +38,8 @@ cc_library(
         ],
     }),
     hdrs = [
+        "blaze_criu.h",
+        "blaze_criu_internal.h",
         "blaze_util.h",
         "blaze_util_platform.h",
     ],
@@ -80,6 +83,7 @@ cc_library(
         "//src/main/cpp/util:numbers",
         "//src/main/cpp/util:port",
         "//src/main/cpp/util:strings",
+        "//src/main/protobuf:command_server_cc_proto",
         "@abseil-cpp//absl/base:log_severity",
         "@abseil-cpp//absl/log:globals",
         "@abseil-cpp//absl/log:initialize",
@@ -118,6 +122,20 @@ windows_resources(
     name = "resources",
     rc_files = ["resources.rc"],
     resources = ["bazel.ico"],
+)
+
+cc_library(
+    name = "blaze_criu_client",
+    srcs = ["blaze_criu_client.cc"],
+    hdrs = ["blaze_criu_client.h"],
+    deps = [
+        ":blaze_util",
+        "//src/main/cpp/util:blaze_exit_code",
+        "//src/main/cpp/util:filesystem",
+        "//src/main/cpp/util:logging",
+        "//src/main/protobuf:command_server_cc_grpc",
+        "//src/main/protobuf:command_server_cc_proto",
+    ],
 )
 
 cc_binary(
@@ -167,6 +185,7 @@ cc_binary(
     deps = [
         ":archive_utils",
         ":bazel_startup_options",
+        ":blaze_criu_client",
         ":blaze_util",
         ":command_extension_adder",
         ":option_processor",
