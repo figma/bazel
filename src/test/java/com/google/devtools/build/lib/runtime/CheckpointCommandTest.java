@@ -88,7 +88,7 @@ public final class CheckpointCommandTest {
             .setStartupOptionsProvider(startup)
             .build();
     runtime.initWorkspace(
-        new BlazeDirectories(directories, scratch.dir("workspace"), null, "bazel"), null);
+        new BlazeDirectories(directories, scratch.dir("workspace"), "bazel"), null);
     runtime.overrideCommands(ImmutableList.of(new CheckpointCommand(), new WorkCommand()));
     runtime.getServerDirectory().createDirectoryAndParents();
     request = runtime.getServerDirectory().getChild("checkpoint.request");
