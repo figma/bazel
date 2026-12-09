@@ -215,7 +215,7 @@ jobs:
           echo "previous figma build for $base: ${max:-none}"
           echo "=> release version / tag: $version"
   test-linux:
-    name: Test the Java checkpoint fixture on Linux x86_64
+    name: Test the CRIU control socket on Linux x86_64
     needs: setup
     runs-on: ubuntu-22.04
     timeout-minutes: 120
@@ -225,7 +225,7 @@ jobs:
         with:
           ref: ${{ needs.setup.outputs.sha }}
           fetch-depth: 0
-      - name: Run CheckpointCommandTest
+      - name: Run the native CRIU suite
         env:
           USE_BAZEL_VERSION: ${{ needs.setup.outputs.upstream_tag }}
         run: |
@@ -242,7 +242,7 @@ jobs:
               chmod +x /usr/local/bin/bazel
               bazel test --incompatible_strict_action_env=true \
                 --linkopt=-fuse-ld=lld --spawn_strategy=local --test_output=all \
-                //src/test/java/com/google/devtools/build/lib/runtime:CheckpointCommandTest
+                //src/test/cpp:blaze_criu_test
             '
 
   test-packaged-redaction:
@@ -273,24 +273,31 @@ jobs:
           printf 'module(name = "redaction_smoke")\n' > MODULE.bazel
           printf 'exports_files(["marker.txt"])\n' > BUILD.bazel
           touch marker.txt
-          startup=(--ignore_all_rc_files --output_user_root="$probe_root/bazel-root" --batch
+          startup=(--ignore_all_rc_files --output_user_root="$probe_root/bazel-root"
             '--redact_client_env=FIGMA_SMOKE_PRIVATE_*')
           run_bazel() {
             env -i HOME="$probe_root/home" PATH="$PATH" USER="$(id -un)" \
               FIGMA_CI_GITHUB_TOKEN=redaction_default_4983 \
-              FIGMA_SMOKE_PRIVATE_TOKEN=redaction_explicit_9876 \
+              FIGMA_SMOKE_PRIVATE_VALUE=redaction_explicit_9876 \
               FIGMA_SMOKE_VISIBLE=redaction_visible_6293 \
               "$binary" "${startup[@]}" "$@"
           }
-          run_bazel build --build_event_json_file="$probe_root/bep.json" //:marker.txt
+          trap 'run_bazel shutdown' EXIT
+          run_bazel build --experimental_build_event_upload_strategy=local \
+            --build_event_json_file="$probe_root/bep.json" //:marker.txt
           server_log="$(run_bazel info server_log)"
           for log in "$server_log" "$probe_root/bep.json"; do
+            echo "Checking $(basename "$log")"
             if grep -Eq 'redaction_default_4983|redaction_explicit_9876' "$log"; then
               echo "::error::A dummy credential was present in $log"
               exit 1
             fi
-            grep -qF -- '--client_env=FIGMA_CI_GITHUB_TOKEN=__private_value_removed__' "$log"
-            grep -qF -- '--client_env=FIGMA_SMOKE_PRIVATE_TOKEN=__private_value_removed__' "$log"
-            grep -qF -- '--client_env=FIGMA_SMOKE_VISIBLE=redaction_visible_6293' "$log"
+            for argument in 'FIGMA_CI_GITHUB_TOKEN=__private_value_removed__' \
+              'FIGMA_SMOKE_PRIVATE_VALUE=__private_value_removed__' 'FIGMA_SMOKE_VISIBLE=redaction_visible_6293'; do
+              if ! grep -qF -- "--client_env=$argument" "$log"; then
+                echo "::error::Expected client environment argument was absent from $(basename "$log"): ${argument%%=*}"
+                exit 1
+              fi
+            done
           done
           echo 'Server log and BEP redaction both passed.'
