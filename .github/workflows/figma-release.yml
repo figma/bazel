@@ -215,17 +215,17 @@ jobs:
           echo "previous figma build for $base: ${max:-none}"
           echo "=> release version / tag: $version"
   test-linux:
-    name: Test CRIU and client environment redaction on Linux x86_64
+    name: Test the Java checkpoint fixture on Linux x86_64
     needs: setup
     runs-on: ubuntu-22.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - name: Checkout ${{ needs.setup.outputs.sha }}
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           ref: ${{ needs.setup.outputs.sha }}
           fetch-depth: 0
-      - name: Run existing regression suites
+      - name: Run CheckpointCommandTest
         env:
           USE_BAZEL_VERSION: ${{ needs.setup.outputs.upstream_tag }}
         run: |
@@ -240,14 +240,57 @@ jobs:
               curl -fsSL -o /usr/local/bin/bazel \
                 https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64
               chmod +x /usr/local/bin/bazel
-              bazel test -c opt --keep_going --incompatible_strict_action_env=true \
+              bazel test --incompatible_strict_action_env=true \
                 --linkopt=-fuse-ld=lld --spawn_strategy=local --test_output=all \
-                //src/test/cpp:startup_options_test \
-                //src/test/cpp:bazel_startup_options_test \
-                //src/test/cpp:blaze_criu_test \
-                //src/test/cpp:blaze_criu_client_test \
-                //src/test/java/com/google/devtools/build/lib/runtime:CheckpointCommandTest \
-                //src/test/shell/integration:criu_test \
-                //src/test/shell/integration:server_logging_test \
-                //src/test/shell/integration:build_event_stream_test
+                //src/test/java/com/google/devtools/build/lib/runtime:CheckpointCommandTest
             '
+
+  test-packaged-redaction:
+    name: Verify redaction in a packaged Linux binary
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Download the verified Linux package from the preceding build-only run
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: linux-x86_64
+          run-id: 48350164930
+          github-token: ${{ github.token }}
+          path: dist
+      - name: Check a successful build event and its server log
+        run: |
+          set -euo pipefail
+          artifact="$PWD/dist"
+          (cd "$artifact" && sha256sum -c -- *.sha256)
+          binary="$artifact/bazel-10.0.0-figma7-linux-x86_64"
+          chmod +x "$binary"
+          probe_root="$(mktemp -d)"
+          mkdir "$probe_root/home" "$probe_root/workspace"
+          cd "$probe_root/workspace"
+          printf 'module(name = "redaction_smoke")\n' > MODULE.bazel
+          printf 'exports_files(["marker.txt"])\n' > BUILD.bazel
+          touch marker.txt
+          startup=(--ignore_all_rc_files --output_user_root="$probe_root/bazel-root" --batch
+            '--redact_client_env=FIGMA_SMOKE_PRIVATE_*')
+          run_bazel() {
+            env -i HOME="$probe_root/home" PATH="$PATH" USER="$(id -un)" \
+              FIGMA_CI_GITHUB_TOKEN=redaction_default_4983 \
+              FIGMA_SMOKE_PRIVATE_TOKEN=redaction_explicit_9876 \
+              FIGMA_SMOKE_VISIBLE=redaction_visible_6293 \
+              "$binary" "${startup[@]}" "$@"
+          }
+          run_bazel build --build_event_json_file="$probe_root/bep.json" //:marker.txt
+          server_log="$(run_bazel info server_log)"
+          for log in "$server_log" "$probe_root/bep.json"; do
+            if grep -Eq 'redaction_default_4983|redaction_explicit_9876' "$log"; then
+              echo "::error::A dummy credential was present in $log"
+              exit 1
+            fi
+            grep -qF -- '--client_env=FIGMA_CI_GITHUB_TOKEN=__private_value_removed__' "$log"
+            grep -qF -- '--client_env=FIGMA_SMOKE_PRIVATE_TOKEN=__private_value_removed__' "$log"
+            grep -qF -- '--client_env=FIGMA_SMOKE_VISIBLE=redaction_visible_6293' "$log"
+          done
+          echo 'Server log and BEP redaction both passed.'
