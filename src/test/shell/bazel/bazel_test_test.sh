@@ -787,6 +787,84 @@ function test_parallel_test_attempts_requires_pass_in_every_shard() {
   done
 }
 
+function test_parallel_test_attempts_incremental_options() {
+  add_rules_shell "MODULE.bazel"
+  mkdir -p incremental_attempts
+  cat > incremental_attempts/BUILD <<'EOF'
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+sh_test(name = "flaky", srcs = ["test.sh"], args = ["flaky"], flaky = True)
+sh_test(name = "stable", srcs = ["test.sh"], args = ["stable"])
+EOF
+  cat > incremental_attempts/test.sh <<'EOF'
+#!/bin/sh
+set -eu
+run="${TEST_RUN_NUMBER:-serial}"
+printf '%s\n' "$run" >> "$ATTEMPT_DIR/$1"
+# Usually fail when we fan out so that no sibling is canceled before it can be counted.
+[ "$run" = serial ] || { [ "$1" = flaky ] && [ -e "$ATTEMPT_DIR/pass-early" ]; }
+EOF
+  chmod +x incremental_attempts/test.sh
+
+  local attempt_dir pid stable_runs
+  attempt_dir=$(mktemp -d "${TEST_TMPDIR}/incremental-attempts.XXXXXXXX")
+  pid=$(bazel info server_pid) || fail "could not get initial Bazel server PID"
+  local -a common=(--spawn_strategy=standalone --jobs=1 --local_test_jobs=1
+                   --test_env=ATTEMPT_DIR="$attempt_dir" --flaky_test_attempts=1,2)
+  local -a targets=(//incremental_attempts:flaky //incremental_attempts:stable)
+
+  bazel test "${common[@]}" --experimental_test_attempt_strategy=serial \
+      "${targets[@]}" &> "$TEST_log" || fail "initial serial tests failed"
+  [ "$(cat "$attempt_dir/flaky")" = serial ] || fail "incorrect initial flaky execution"
+  [ "$(cat "$attempt_dir/stable")" = serial ] || fail "incorrect initial stable execution"
+
+  : > "$attempt_dir/flaky"
+  bazel test "${common[@]}" --experimental_test_attempt_strategy=parallel \
+      "${targets[@]}" &> "$TEST_log" && fail "the flaky target's parallel runs should fail"
+  expect_log "//incremental_attempts:flaky .*FAILED"
+  expect_log "//incremental_attempts:stable .*PASSED"
+  [ "$(LC_ALL=C sort "$attempt_dir/flaky")" = $'1\n2' ] || fail "expected exactly two flaky runs"
+
+  bazel test "${common[@]}" --experimental_test_attempt_strategy=serial \
+      "${targets[@]}" &> "$TEST_log" || fail "parallel behavior leaked into serial mode"
+  # After returning to serial, an identical invocation must use the ordinary result cache.
+  : > "$attempt_dir/flaky"
+  stable_runs=$(wc -l < "$attempt_dir/stable")
+  bazel test "${common[@]}" --experimental_test_attempt_strategy=serial \
+      "${targets[@]}" &> "$TEST_log" || fail "expected cached serial tests to pass"
+  expect_log_n "(cached) PASSED" 2
+  [ ! -s "$attempt_dir/flaky" ] || fail "serial flaky test reran instead of using its cache"
+  [ "$(wc -l < "$attempt_dir/stable")" = "$stable_runs" ] \
+      || fail "stable test reran instead of using its cache"
+
+  local -a parallel=("${common[@]}" --experimental_test_attempt_strategy=parallel)
+  local one=--flaky_test_attempts=//incremental_attempts:flaky@1
+  local three=--flaky_test_attempts=//incremental_attempts:flaky@3
+  # Cancel a group, then revisit exactly this configuration after changing the budget.
+  touch "$attempt_dir/pass-early"
+  bazel test "${parallel[@]}" "$one" "$three" "${targets[@]}" &> "$TEST_log" \
+      || fail "the first parallel pass should cancel siblings"
+  expect_log '^CANCELLED: //incremental_attempts:flaky'
+  rm "$attempt_dir/pass-early"
+
+  # The last matching per-label override wins over both the pair and the other override.
+  bazel test "${parallel[@]}" "$three" "$one" "${targets[@]}" &> "$TEST_log" \
+      || fail "the first one-attempt configuration should pass"
+  : > "$attempt_dir/flaky"
+  bazel test "${parallel[@]}" "$one" "$three" "${targets[@]}" &> "$TEST_log" \
+      && fail "the three-attempt configuration should fail"
+  expect_log "//incremental_attempts:flaky .*FAILED"
+  expect_log "//incremental_attempts:stable .*PASSED"
+  [ "$(LC_ALL=C sort "$attempt_dir/flaky")" = $'1\n2\n3' ] || fail "expected exactly three runs"
+
+  bazel test "${parallel[@]}" "$three" "$one" "${targets[@]}" &> "$TEST_log" \
+      || fail "the three-attempt budget leaked into the final one-attempt configuration"
+  if grep -qv '^serial$' "$attempt_dir/stable"; then
+    fail "the unaffected stable test ran as part of a parallel attempt group"
+  fi
+  [ "$(bazel info server_pid)" = "$pid" ] || fail "the Bazel server changed during the test"
+}
+
 # Tests that the test.xml is extracted from the sandbox correctly.
 function test_xml_is_present() {
   mkdir -p dir

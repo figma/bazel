@@ -59,29 +59,30 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
 
 /** A strategy for executing a {@link TestRunnerAction}. */
 public abstract class TestStrategy implements TestActionContext {
   private static class AttemptGroupImpl implements AttemptGroup {
-    private boolean cancelled;
-    private final Set<Thread> runningThreads;
-
-    private AttemptGroupImpl() {
-      cancelled = false;
-      runningThreads = new HashSet<>();
+    private enum State {
+      RUNNING,
+      FINALIZING,
+      CANCELLED
     }
+
+    // The same monitor guards both cancellation and the transition to terminal finalization.
+    private final Map<Thread, State> attempts = new HashMap<>();
+    private boolean cancelled;
 
     @Override
     public synchronized void register() throws InterruptedException {
-      Verify.verify(runningThreads.add(Thread.currentThread()));
-
+      State previous =
+          attempts.putIfAbsent(Thread.currentThread(), cancelled ? State.CANCELLED : State.RUNNING);
+      Verify.verify(previous == null);
       if (cancelled) {
         throw new InterruptedException();
       }
@@ -89,7 +90,23 @@ public abstract class TestStrategy implements TestActionContext {
 
     @Override
     public synchronized void unregister() {
-      Verify.verify(runningThreads.remove(Thread.currentThread()));
+      Verify.verify(attempts.remove(Thread.currentThread()) != null);
+    }
+
+    @Override
+    public synchronized void beginFinalization() throws InterruptedException {
+      Thread current = Thread.currentThread();
+      State state = attempts.get(current);
+      if (Thread.interrupted() || state == State.CANCELLED) {
+        throw new InterruptedException();
+      }
+      Verify.verify(state == State.RUNNING);
+      attempts.put(current, State.FINALIZING);
+    }
+
+    @Override
+    public synchronized boolean currentAttemptCancelled() {
+      return attempts.get(Thread.currentThread()) == State.CANCELLED;
     }
 
     @Override
@@ -105,9 +122,10 @@ public abstract class TestStrategy implements TestActionContext {
 
       cancelled = true;
 
-      for (Thread thread : runningThreads) {
-        if (thread != Thread.currentThread()) {
-          thread.interrupt();
+      for (var entry : attempts.entrySet()) {
+        if (entry.getKey() != Thread.currentThread() && entry.getValue() == State.RUNNING) {
+          entry.setValue(State.CANCELLED);
+          entry.getKey().interrupt();
         }
       }
     }

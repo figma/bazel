@@ -1046,53 +1046,48 @@ public class TestRunnerAction extends AbstractAction
 
     List<SpawnResult> spawnResults = new ArrayList<>();
     List<ProcessedAttemptResult> failedAttempts = new ArrayList<>();
-    TestRunnerSpawn testRunnerSpawn = null;
-    AttemptGroup attemptGroup = null;
 
     try {
+      TestRunnerSpawn testRunnerSpawn =
+          testActionContext.createTestRunnerSpawn(this, actionExecutionContext);
+      AttemptGroup attemptGroup =
+          cancelConcurrentTests != CancelConcurrentTests.NEVER
+              ? testActionContext.getAttemptGroup(getOwner(), shardNum)
+              : AttemptGroup.NOOP;
+      var cancelOnResult =
+          switch (cancelConcurrentTests) {
+            case NEVER -> null;
+            case ON_FAILED -> Result.FAILED_CAN_RETRY;
+            case ON_PASSED -> Result.PASSED;
+          };
       try {
-        testRunnerSpawn = testActionContext.createTestRunnerSpawn(this, actionExecutionContext);
-        attemptGroup =
-            cancelConcurrentTests != CancelConcurrentTests.NEVER
-                ? testActionContext.getAttemptGroup(getOwner(), shardNum)
-                : AttemptGroup.NOOP;
-        var cancelOnResult =
-            switch (cancelConcurrentTests) {
-              case NEVER -> null;
-              case ON_FAILED -> Result.FAILED_CAN_RETRY;
-              case ON_PASSED -> Result.PASSED;
-            };
-        try {
-          attemptGroup.register();
-          var result =
-              executeAllAttempts(
-                  testRunnerSpawn,
-                  testActionContext.isTestKeepGoing(),
-                  cancelOnResult,
-                  attemptGroup,
-                  spawnResults,
-                  failedAttempts);
+        attemptGroup.register();
+        var result =
+            executeAllAttempts(
+                testRunnerSpawn,
+                testActionContext.isTestKeepGoing(),
+                cancelOnResult,
+                attemptGroup,
+                spawnResults,
+                failedAttempts);
 
-          // If the current test attempt is requested to be cancelled after it has finished, we need
-          // to handle the interruption here and clear the interrupted status. Otherwise, the
-          // interrupted status will be propagated to skyframe and the whole invocation will be
-          // cancelled.
-          if (Thread.interrupted()) {
-            throw new InterruptedException();
-          }
-
-          return result;
-        } finally {
-          attemptGroup.unregister();
+        // An invocation-wide interruption should still propagate to Skyframe.
+        if (Thread.interrupted()) {
+          throw new InterruptedException();
         }
+        return result;
       } catch (InterruptedException e) {
-        if (!attemptGroup.cancelled()) {
+        if (!attemptGroup.currentAttemptCancelled()) {
           throw e;
         }
 
+        // The group may have interrupted this thread after its spawn had already returned.
+        Thread.interrupted();
         testRunnerSpawn.finalizeCancelledTest(failedAttempts);
         createEmptyOutputs(testRunnerSpawn.getActionExecutionContext());
         return ActionResult.create(spawnResults);
+      } finally {
+        attemptGroup.unregister();
       }
     } catch (ExecException e) {
       throw ActionExecutionException.fromExecException(e, this);
@@ -1287,6 +1282,8 @@ public class TestRunnerAction extends AbstractAction
           continue;
         }
       }
+      // Claim terminal completion before writing outputs or posting any final result events.
+      attemptGroup.beginFinalization();
       testRunnerSpawn.finalizeTest(result, failedAttempts);
 
       if (!keepGoing && testResult != TestAttemptResult.Result.PASSED) {
