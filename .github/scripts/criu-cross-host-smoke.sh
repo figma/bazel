@@ -9,7 +9,14 @@ mkdir -p "$bundle" "$logs"
 
 prepare() {
   sudo apt-get update -qq
-  sudo apt-get install -y -qq criu
+  sudo apt-get install -y -qq build-essential libaio-dev libcap-dev liblz4-dev libnet-dev \
+    libnl-3-dev libnl-route-3-dev libprotobuf-c-dev libprotobuf-dev pkg-config \
+    protobuf-c-compiler protobuf-compiler python3-protobuf uuid-dev
+  local criu_source="$RUNNER_TEMP/criu-source"
+  git clone --quiet --depth 1 --branch v4.3 https://github.com/checkpoint-restore/criu.git "$criu_source"
+  test "$(git -C "$criu_source" rev-parse HEAD)" = 2b7ac603cda31d015d91c856c34c557cb2300e7d
+  make -s -C "$criu_source" -j"$(nproc)" criu
+  sudo make -s -C "$criu_source" install-criu PREFIX=/usr/local SBINDIR=/usr/local/bin
   # GitHub's Ubuntu runners restrict the rootless user namespace Bazel needs.
   if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
     sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
