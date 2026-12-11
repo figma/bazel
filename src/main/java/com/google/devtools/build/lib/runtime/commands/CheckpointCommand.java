@@ -15,6 +15,7 @@ package com.google.devtools.build.lib.runtime.commands;
 
 import static com.google.devtools.build.lib.runtime.Command.BuildPhase.NONE;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.concurrent.PooledInterner;
 import com.google.devtools.build.lib.events.Event;
@@ -33,9 +34,11 @@ import com.google.devtools.common.options.Option;
 import com.google.devtools.common.options.OptionDocumentationCategory;
 import com.google.devtools.common.options.OptionEffectTag;
 import com.google.devtools.common.options.OptionMetadataTag;
+import com.google.devtools.common.options.OptionPriority.PriorityCategory;
 import com.google.devtools.common.options.OptionsBase;
 import com.google.devtools.common.options.OptionsClass;
 import com.google.devtools.common.options.OptionsParser;
+import com.google.devtools.common.options.OptionsParsingException;
 import com.google.devtools.common.options.OptionsParsingResult;
 import java.io.IOException;
 
@@ -88,7 +91,18 @@ public final class CheckpointCommand implements BlazeCommand {
   private static final long POLL_INTERVAL_MILLIS = 50;
 
   @Override
-  public void editOptions(OptionsParser optionsParser) {}
+  public void editOptions(OptionsParser optionsParser) {
+    // The command remains parked across restore, where monotonic time can move backwards.
+    // Disable both trace and slow-operation profiling before the dispatcher starts the profiler.
+    try {
+      optionsParser.parse(
+          PriorityCategory.SOFTWARE_REQUIREMENT,
+          "Checkpoint commands cannot carry profiler state across CRIU restore",
+          ImmutableList.of("--generate_json_trace_profile=no", "--noalways_profile_slow_operations"));
+    } catch (OptionsParsingException e) {
+      throw new IllegalStateException("Known options failed to parse", e);
+    }
+  }
 
   @Override
   public BlazeCommandResult exec(CommandEnvironment env, OptionsParsingResult options) {
