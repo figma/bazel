@@ -1,0 +1,95 @@
+name: CRIU checkpoint profiler candidate (test only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact reviewed candidate to test and build (no publication)
+        required: true
+        type: string
+        default: a5cff85d28e210b3c7a214ab1c9a39c048f19212
+
+permissions:
+  contents: read
+
+jobs:
+  checkpoint-profiler:
+    name: Checkpoint profiler regression and Linux candidate
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+      - name: Prove regression and build candidate
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          mkdir -p reports dist
+          git rev-parse HEAD > reports/source-sha.txt
+          docker run --rm -i \
+            -v "$PWD":/workspace -w /workspace \
+            -e SOURCE_SHA -e USE_BAZEL_VERSION=10.0.0rc4 \
+            ubuntu:20.04 bash -euo pipefail -s <<'BASH'
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y build-essential lld python3 zip unzip curl ca-certificates git
+          curl -fsSL -o /usr/local/bin/bazel \
+            https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64
+          chmod +x /usr/local/bin/bazel
+          target=//src/test/java/com/google/devtools/build/lib/runtime:CheckpointCommandTest
+          command_source=src/main/java/com/google/devtools/build/lib/runtime/commands/CheckpointCommand.java
+          testlogs=bazel-testlogs/src/test/java/com/google/devtools/build/lib/runtime/CheckpointCommandTest
+          flags=(--incompatible_strict_action_env=true --linkopt=-fuse-ld=lld --spawn_strategy=local)
+
+          # Keep the new regression, but restore the published implementation.
+          git show bead439cecd1ae3e913fe720dbe52b535bbdacd6:"$command_source" > "$command_source"
+          set +e
+          bazel test "${flags[@]}" --test_output=all \
+            --test_filter=com.google.devtools.build.lib.runtime.CheckpointCommandTest#checkpointDoesNotProfileAndFollowingCommandStillProfiles \
+            "$target" 2>&1 | tee reports/baseline.log
+          baseline_status=${PIPESTATUS[0]}
+          set -e
+          test "$baseline_status" -eq 3
+          cp "$testlogs/test.xml" reports/baseline.xml
+          python3 - <<'PYTEST'
+          import xml.etree.ElementTree as ET
+          root = ET.parse('reports/baseline.xml').getroot()
+          failures = [
+              failure
+              for case in root.iter('testcase')
+              if case.get('name') == 'checkpointDoesNotProfileAndFollowingCommandStillProfiles'
+              for failure in case.findall('failure')
+          ]
+          assert failures, 'The checkpoint profiling regression must fail on the published implementation'
+          assert any('expected to be false' in ''.join(f.itertext()) for f in failures), failures
+          print('Confirmed regression: the published checkpoint leaves the profiler active.')
+          PYTEST
+
+          git checkout "$SOURCE_SHA" -- "$command_source"
+          git diff --exit-code
+          bazel test "${flags[@]}" --test_output=all "$target" 2>&1 | tee reports/candidate-tests.log
+          cp "$testlogs/test.xml" reports/candidate.xml
+          bazel build "${flags[@]}" \
+            --embed_label=10.0.0-figma7-criu-profiler-a5cff85d28 //src:bazel \
+            2>&1 | tee reports/candidate-build.log
+          cp bazel-bin/src/bazel dist/bazel-criu-profiler-linux-x86_64
+          chmod +x dist/bazel-criu-profiler-linux-x86_64
+          sha256sum dist/bazel-criu-profiler-linux-x86_64 > dist/SHA256SUMS
+          git rev-parse HEAD > dist/SOURCE_SHA
+          BASH
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkpoint-profiler-test-results
+          path: reports/
+      - name: Upload candidate (no release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkpoint-profiler-linux-x86_64
+          path: dist/
