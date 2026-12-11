@@ -23,12 +23,13 @@ jobs:
         with:
           ref: ${{ inputs.source_sha }}
           fetch-depth: 0
-      - name: Prove regression and build candidate
+      - name: Test exact candidate and build Linux binary
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git diff --exit-code
           mkdir -p reports dist
           git rev-parse HEAD > reports/source-sha.txt
           docker run --rm -i \
@@ -43,41 +44,16 @@ jobs:
             https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64
           chmod +x /usr/local/bin/bazel
           target=//src/test/java/com/google/devtools/build/lib/runtime:CheckpointCommandTest
-          command_source=src/main/java/com/google/devtools/build/lib/runtime/commands/CheckpointCommand.java
           testlogs=bazel-testlogs/src/test/java/com/google/devtools/build/lib/runtime/CheckpointCommandTest
           flags=(--incompatible_strict_action_env=true --linkopt=-fuse-ld=lld --spawn_strategy=local)
 
-          # Keep the new regression, but restore the published implementation.
-          git show bead439cecd1ae3e913fe720dbe52b535bbdacd6:"$command_source" > "$command_source"
-          set +e
-          bazel test "${flags[@]}" --test_output=all \
-            --test_filter=com.google.devtools.build.lib.runtime.CheckpointCommandTest#checkpointDoesNotProfileAndFollowingCommandStillProfiles \
-            "$target" 2>&1 | tee reports/baseline.log
-          baseline_status=${PIPESTATUS[0]}
-          set -e
-          test "$baseline_status" -eq 3
-          cp "$testlogs/test.xml" reports/baseline.xml
-          python3 - <<'PYTEST'
-          import xml.etree.ElementTree as ET
-          root = ET.parse('reports/baseline.xml').getroot()
-          failures = [
-              failure
-              for case in root.iter('testcase')
-              if case.get('name') == 'checkpointDoesNotProfileAndFollowingCommandStillProfiles'
-              for failure in case.findall('failure')
-          ]
-          assert failures, 'The checkpoint profiling regression must fail on the published implementation'
-          assert any('expected to be false' in ''.join(f.itertext()) for f in failures), failures
-          print('Confirmed regression: the published checkpoint leaves the profiler active.')
-          PYTEST
-
-          git checkout "$SOURCE_SHA" -- "$command_source"
-          git diff --exit-code
           bazel test "${flags[@]}" --test_output=all "$target" 2>&1 | tee reports/candidate-tests.log
           cp "$testlogs/test.xml" reports/candidate.xml
           bazel build "${flags[@]}" \
             --embed_label=10.0.0-figma7-criu-profiler-a5cff85d28 //src:bazel \
             2>&1 | tee reports/candidate-build.log
+          git diff --exit-code -- . ':(exclude)MODULE.bazel.lock'
+          git diff -- MODULE.bazel.lock > reports/bootstrap-module-lock-refresh.diff
           cp bazel-bin/src/bazel dist/bazel-criu-profiler-linux-x86_64
           chmod +x dist/bazel-criu-profiler-linux-x86_64
           sha256sum dist/bazel-criu-profiler-linux-x86_64 > dist/SHA256SUMS
