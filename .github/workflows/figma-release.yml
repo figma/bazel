@@ -38,6 +38,7 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
           apt-get install -y build-essential lld python3 zip unzip curl ca-certificates git
+          git config --global --add safe.directory /workspace
           curl -fsSL -o /usr/local/bin/bazel \
             https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64
           chmod +x /usr/local/bin/bazel
