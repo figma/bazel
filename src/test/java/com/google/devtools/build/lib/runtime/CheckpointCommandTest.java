@@ -21,6 +21,7 @@ import static org.junit.Assert.assertThrows;
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
+import com.google.devtools.build.lib.profiler.Profiler;
 import com.google.devtools.build.lib.runtime.CommandDispatcher.UiVerbosity;
 import com.google.devtools.build.lib.runtime.commands.CheckpointCommand;
 import com.google.devtools.build.lib.runtime.proto.InvocationPolicyOuterClass.InvocationPolicy;
@@ -64,6 +65,7 @@ public final class CheckpointCommandTest {
 
     @Override
     public BlazeCommandResult exec(CommandEnvironment env, OptionsParsingResult options) {
+      assertThat(Profiler.instance().isActive()).isTrue();
       workStarted.countDown();
       try {
         workFinished.await();
@@ -129,9 +131,14 @@ public final class CheckpointCommandTest {
         ext -> {});
   }
 
-  private Future<BlazeCommandResult> checkpoint() throws Exception {
+  private Future<BlazeCommandResult> checkpoint(String... options) throws Exception {
     FileSystemUtils.writeContentAsLatin1(request, "request-token");
-    return executor.submit(() -> run("checkpoint", "--checkpoint_token=request-token"));
+    ImmutableList<String> args =
+        ImmutableList.<String>builder()
+            .add("checkpoint", "--checkpoint_token=request-token")
+            .add(options)
+            .build();
+    return executor.submit(() -> run(args.toArray(new String[0])));
   }
 
   private void awaitReadiness() throws Exception {
@@ -140,6 +147,31 @@ public final class CheckpointCommandTest {
     assertThat(sentinel.exists()).isTrue();
     assertThat(new String(FileSystemUtils.readContentAsLatin1(sentinel)))
         .isEqualTo("request-token");
+  }
+
+  @Test
+  public void checkpointDoesNotProfileAndFollowingCommandStillProfiles() throws Exception {
+    workFinished.countDown();
+    assertThat(run("work").getExitCode()).isEqualTo(ExitCode.SUCCESS);
+    Future<BlazeCommandResult> checkpoint = checkpoint();
+    awaitReadiness();
+    assertThat(Profiler.instance().isActive()).isFalse();
+    sentinel.delete();
+    assertThat(checkpoint.get(10, SECONDS).getExitCode()).isEqualTo(ExitCode.SUCCESS);
+    assertThat(run("work").getExitCode()).isEqualTo(ExitCode.SUCCESS);
+  }
+
+  @Test
+  public void checkpointDisablesExplicitProfilingOptions() throws Exception {
+    Future<BlazeCommandResult> checkpoint =
+        checkpoint(
+            "--generate_json_trace_profile=yes",
+            "--always_profile_slow_operations",
+            "--profile=checkpoint.profile");
+    awaitReadiness();
+    assertThat(Profiler.instance().isActive()).isFalse();
+    sentinel.delete();
+    assertThat(checkpoint.get(10, SECONDS).getExitCode()).isEqualTo(ExitCode.SUCCESS);
   }
 
   @Test
