@@ -36,9 +36,10 @@ public interface TestActionContext extends ActionContext {
    *
    * <p>When one attempt matches the result specified by {@link
    * com.google.devtools.build.lib.analysis.test.TestConfiguration.TestOptions.CancelConcurrentTests},
-   * threads running the other attempts get an {@link InterruptedException} and {@link #cancelled()}
-   * will in the future return true. When a thread joins an attempt group that is already cancelled,
-   * {@link InterruptedException} will be thrown on the call to {@link #register()}.
+   * threads running other attempts that have not begun finalizing receive an
+   * {@link InterruptedException}, and {@link #cancelled()} will return true. When a thread joins an
+   * attempt group that is already cancelled, {@link #register()} throws
+   * {@link InterruptedException}.
    */
   interface AttemptGroup {
 
@@ -57,6 +58,15 @@ public interface TestActionContext extends ActionContext {
      */
     void cancelOthers();
 
+    /**
+     * Starts publishing the current attempt's terminal result. Throws if cancellation won the race
+     * to complete this attempt. Once this succeeds, siblings cannot cancel this attempt.
+     */
+    void beginFinalization() throws InterruptedException;
+
+    /** Whether the attempt on the current thread was cancelled by another attempt. */
+    boolean currentAttemptCancelled();
+
     /** Whether the attempt group has been cancelled. */
     boolean cancelled();
 
@@ -71,6 +81,14 @@ public interface TestActionContext extends ActionContext {
 
           @Override
           public void cancelOthers() {}
+
+          @Override
+          public void beginFinalization() {}
+
+          @Override
+          public boolean currentAttemptCancelled() {
+            return false;
+          }
 
           @Override
           public boolean cancelled() {

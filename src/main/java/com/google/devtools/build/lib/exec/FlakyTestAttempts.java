@@ -15,7 +15,10 @@
 package com.google.devtools.build.lib.exec;
 
 import com.google.common.base.Splitter;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import com.google.devtools.build.lib.analysis.config.PerLabelOptions;
+import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.common.options.OptionsParsingException;
 import java.util.List;
 import java.util.Objects;
@@ -38,6 +41,20 @@ public final class FlakyTestAttempts {
 
   public int getFlakyAttempts() {
     return flakyAttempts;
+  }
+
+  /** Resolves the budget for a label; the last matching option wins. */
+  public static FlakyTestAttempts forLabel(List<PerLabelOptions> attemptOptions, Label label) {
+    for (PerLabelOptions perLabelAttempts : Lists.reverse(attemptOptions)) {
+      if (perLabelAttempts.isIncluded(label)) {
+        try {
+          return parse(Iterables.getOnlyElement(perLabelAttempts.getOptions()));
+        } catch (OptionsParsingException e) {
+          throw new IllegalStateException("Invalid --flaky_test_attempts value", e);
+        }
+      }
+    }
+    return DEFAULT;
   }
 
   public int getAttempts(boolean isFlaky) {

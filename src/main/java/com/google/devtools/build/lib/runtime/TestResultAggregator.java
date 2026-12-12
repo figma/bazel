@@ -226,7 +226,10 @@ final class TestResultAggregator {
         }
         // Under the RunsPerTestDetectsFlakes option, return flaky if 0 < p < (n-cancelled) shards
         // pass. Otherwise, we aggregate the shardStatus.
-        if (passes == 0 || (passes + cancelled) == runsPerTestForLabel) {
+        if (testParams.parallelTestAttempts() && cancelled == runsPerTestForLabel) {
+          // Cancellation on pass cannot explain a shard with no completed attempts.
+          status = aggregateStatus(status, BlazeTestStatus.INCOMPLETE);
+        } else if (passes == 0 || (passes + cancelled) == runsPerTestForLabel) {
           status = aggregateStatus(status, shardStatus);
         } else {
           status = aggregateStatus(status, BlazeTestStatus.FLAKY);

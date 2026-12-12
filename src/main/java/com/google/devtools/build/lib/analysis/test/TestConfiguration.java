@@ -80,6 +80,32 @@ public class TestConfiguration extends Fragment {
   /** Command-line options. */
   @OptionsClass
   public abstract static class TestOptions extends FragmentOptions {
+    // Derived from ExecutionOptions only for parallel mode, so changing the retry budget in a
+    // serial invocation still does not invalidate analysis.
+    @Option(
+        name = "parallel test attempts",
+        defaultValue = "false",
+        documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+        effectTags = {OptionEffectTag.LOADING_AND_ANALYSIS},
+        metadataTags = {OptionMetadataTag.INTERNAL},
+        help = "Whether to schedule the attempt budget as separate test actions.")
+    public abstract boolean getParallelTestAttempts();
+
+    public abstract void setParallelTestAttempts(boolean value);
+
+    @Option(
+        name = "parallel test attempt budgets",
+        defaultValue = "null",
+        allowMultiple = true,
+        converter = PerLabelOptions.PerLabelOptionsConverter.class,
+        documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+        effectTags = {OptionEffectTag.LOADING_AND_ANALYSIS},
+        metadataTags = {OptionMetadataTag.INTERNAL},
+        help = "The execution-phase test attempt budgets when promoted to analysis-time options.")
+    public abstract List<PerLabelOptions> getParallelTestAttemptBudgets();
+
+    public abstract void setParallelTestAttemptBudgets(List<PerLabelOptions> value);
+
     private static final ImmutableSet<OptionDefinition> ALWAYS_INVALIDATE_WHEN_CHANGED =
         ImmutableSet.of(
             OptionsParser.getOptionDefinitionByName(TestOptions.class, "trim_test_configuration"),
@@ -466,6 +492,14 @@ public class TestConfiguration extends Fragment {
       }
     }
     return 1;
+  }
+
+  public boolean parallelTestAttempts() {
+    return options.getParallelTestAttempts();
+  }
+
+  public List<PerLabelOptions> parallelTestAttemptBudgets() {
+    return options.getParallelTestAttemptBudgets();
   }
 
   public boolean runsPerTestDetectsFlakes() {
