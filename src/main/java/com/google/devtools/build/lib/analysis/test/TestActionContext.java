@@ -26,6 +26,7 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.view.test.TestStatus.TestResultData;
 import java.io.IOException;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import javax.annotation.Nullable;
 
 /** A context for the execution of test actions ({@link TestRunnerAction}). */
@@ -191,8 +192,9 @@ public interface TestActionContext extends ActionContext {
   interface TestRunnerSpawn {
     ActionExecutionContext getActionExecutionContext();
 
-    /** Run the test attempt. Blocks until the attempt is complete. */
-    TestAttemptResult execute() throws InterruptedException, IOException, ExecException;
+    /** Runs the attempt to completion, optionally checking if a sibling canceled the test body. */
+    TestAttemptResult execute(@Nullable BooleanSupplier cancelledBySibling)
+        throws InterruptedException, IOException, ExecException;
 
     /**
      * After the first attempt has run, this method is called to determine the maximum number of

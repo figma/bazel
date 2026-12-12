@@ -1250,7 +1250,9 @@ public class TestRunnerAction extends AbstractAction
     int maxAttempts = 0;
 
     while (true) {
-      TestAttemptResult result = testRunnerSpawn.execute();
+      TestAttemptResult result =
+          testRunnerSpawn.execute(
+              parallelTestAttempt ? attemptGroup::currentAttemptCancelled : null);
       spawnResults.addAll(result.spawnResults());
       TestAttemptResult.Result testResult = result.result();
       if (testResult == cancelOnResult) {
