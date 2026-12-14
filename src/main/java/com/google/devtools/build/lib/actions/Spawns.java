@@ -22,11 +22,42 @@ import com.google.devtools.build.lib.vfs.Path;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import javax.annotation.Nullable;
 
 /** Helper methods relating to implementations of {@link Spawn}. */
 public final class Spawns {
+  private static final ThreadLocal<HedgedTestSpawn> hedgedTestSpawn = new ThreadLocal<>();
+
   private Spawns() {}
+
+  private record HedgedTestSpawn(Spawn spawn, BooleanSupplier cancelledBySibling) {}
+
+  /** Scope for sibling cancellation of a test-body spawn executed on the current thread. */
+  public interface HedgedTestSpawnScope extends AutoCloseable {
+    @Override
+    void close();
+  }
+
+  public static HedgedTestSpawnScope trackHedgedTestSpawn(
+      Spawn spawn, BooleanSupplier cancelledBySibling) {
+    HedgedTestSpawn previous = hedgedTestSpawn.get();
+    hedgedTestSpawn.set(new HedgedTestSpawn(spawn, cancelledBySibling));
+    return () -> {
+      if (previous == null) {
+        hedgedTestSpawn.remove();
+      } else {
+        hedgedTestSpawn.set(previous);
+      }
+    };
+  }
+
+  /** Returns the cancellation check for this spawn, if scoped on the current thread. */
+  @Nullable
+  public static BooleanSupplier getHedgedTestSpawnCancellation(Spawn spawn) {
+    HedgedTestSpawn hedge = hedgedTestSpawn.get();
+    return hedge != null && hedge.spawn() == spawn ? hedge.cancelledBySibling() : null;
+  }
 
   /** Returns {@code true} if the result of {@code spawn} may be cached. */
   public static boolean mayBeCached(Spawn spawn) {

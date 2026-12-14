@@ -16,7 +16,9 @@ package com.google.devtools.build.lib.exec;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.times;
@@ -70,6 +72,7 @@ import com.google.devtools.build.lib.runtime.TestSummaryOptions;
 import com.google.devtools.build.lib.server.FailureDetails;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.server.FailureDetails.Spawn.Code;
+import com.google.devtools.build.lib.testutil.TestThread;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.util.io.FileOutErr;
 import com.google.devtools.build.lib.vfs.FileSystem;
@@ -85,6 +88,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.junit.Before;
@@ -949,6 +953,111 @@ public final class StandaloneTestStrategyTest extends BuildViewTestCase {
                 .filter((e) -> e.getKind() == EventKind.ERROR)
                 .collect(Collectors.toList()))
         .isEmpty();
+  }
+
+  @Test
+  public void testCancelConcurrentTestsDoesNotReplacePublishedResult() throws Exception {
+    useConfiguration(
+        "--runs_per_test=2",
+        "--runs_per_test_detects_flakes",
+        "--experimental_cancel_concurrent_tests=ON_PASSED");
+    scratch.file("standalone/empty_test.sh", "this does not get executed, it is mocked out");
+    scratch.file(
+        "standalone/BUILD",
+        """
+        load('//test_defs:foo_test.bzl', 'foo_test')
+        foo_test(
+            name = "empty_test",
+            size = "small",
+            srcs = ["empty_test.sh"],
+        )
+        """);
+    ImmutableList<TestRunnerAction> actions = getTestActions("//standalone:empty_test");
+    assertThat(actions).hasSize(2);
+    TestRunnerAction failingAction = actions.get(0);
+    TestRunnerAction passingAction = actions.get(1);
+    ExecutionOptions executionOptions = Options.getDefaults(ExecutionOptions.class);
+    Path tmpDirRoot = TestStrategy.getTmpRoot(rootDirectory, outputBase, executionOptions);
+    CountDownLatch failurePublished = new CountDownLatch(1);
+    CountDownLatch releaseFailure = new CountDownLatch(1);
+    CountDownLatch failureFinished = new CountDownLatch(1);
+    StandaloneTestStrategy strategy =
+        new StandaloneTestStrategy(executionOptions, TestSummaryOptions.DEFAULTS, tmpDirRoot) {
+          @Override
+          protected void postTestResult(ActionExecutionContext context, TestResult result)
+              throws IOException {
+            if (result.getTestAction() == passingAction) {
+              // The passing attempt has already requested cancellation. Let the failing attempt
+              // finish before publishing the pass, so a duplicate result cannot hide behind it.
+              AttemptGroup group =
+                  getAttemptGroup(passingAction.getOwner(), passingAction.getShardNum());
+              assertThat(group.cancelled()).isTrue();
+              releaseFailure.countDown();
+              assertThat(awaitUninterruptibly(failureFinished, 10, SECONDS)).isTrue();
+            }
+            super.postTestResult(context, result);
+            if (result.getTestAction() == failingAction
+                && result.getData().getStatus() == BlazeTestStatus.FAILED) {
+              failurePublished.countDown();
+              // Keep any cancellation interrupt pending until the production code can observe it.
+              assertThat(awaitUninterruptibly(releaseFailure, 10, SECONDS)).isTrue();
+            }
+          }
+        };
+    when(spawnStrategy.exec(any(), any()))
+        .thenAnswer(
+            unused -> {
+              FileSystemUtils.touchFile(failingAction.resolve(getExecRoot()).getXmlOutputPath());
+              throw new SpawnExecException("test failed", FAILED_TEST_SPAWN, false);
+            })
+        .thenAnswer(
+            unused -> {
+              FileSystemUtils.touchFile(passingAction.resolve(getExecRoot()).getXmlOutputPath());
+              return ImmutableList.of(PASSED_TEST_SPAWN);
+            });
+    Path failureOutDir = tmpDirRoot.getRelative("failure");
+    Path passOutDir = tmpDirRoot.getRelative("pass");
+    failureOutDir.createDirectoryAndParents();
+    passOutDir.createDirectoryAndParents();
+    ActionExecutionContext failingContext =
+        new FakeActionExecutionContext(
+            createTempOutErr(failureOutDir), inputMetadataFor(failingAction), spawnStrategy);
+    ActionExecutionContext passingContext =
+        new FakeActionExecutionContext(
+            createTempOutErr(passOutDir), inputMetadataFor(passingAction), spawnStrategy);
+    TestThread failingThread =
+        new TestThread(
+            () -> {
+              try {
+                execute(failingAction, failingContext, strategy);
+              } finally {
+                failureFinished.countDown();
+              }
+            });
+    failingThread.setDaemon(true);
+    failingThread.start();
+    try {
+      assertThat(failurePublished.await(10, SECONDS)).isTrue();
+      execute(passingAction, passingContext, strategy);
+    } finally {
+      releaseFailure.countDown();
+      failingThread.joinAndAssertState(SECONDS.toMillis(10));
+    }
+
+    ImmutableList<TestResult> results =
+        storedEvents.getPosts().stream()
+            .filter(TestResult.class::isInstance)
+            .map(TestResult.class::cast)
+            .collect(toImmutableList());
+    assertThat(results.stream().map(TestResult::getTestAction).collect(toImmutableList()))
+        .containsExactly(failingAction, passingAction)
+        .inOrder();
+    assertThat(
+            results.stream()
+                .map(result -> result.getData().getStatus())
+                .collect(toImmutableList()))
+        .containsExactly(BlazeTestStatus.FAILED, BlazeTestStatus.PASSED)
+        .inOrder();
   }
 
   @Test

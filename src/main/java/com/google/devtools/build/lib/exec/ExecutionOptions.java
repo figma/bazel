@@ -35,6 +35,7 @@ import com.google.devtools.common.options.EnumConverter;
 import com.google.devtools.common.options.Option;
 import com.google.devtools.common.options.OptionDocumentationCategory;
 import com.google.devtools.common.options.OptionEffectTag;
+import com.google.devtools.common.options.OptionMetadataTag;
 import com.google.devtools.common.options.OptionsBase;
 import com.google.devtools.common.options.OptionsClass;
 import com.google.devtools.common.options.OptionsParsingException;
@@ -260,8 +261,8 @@ public abstract class ExecutionOptions extends OptionsBase {
       documentationCategory = OptionDocumentationCategory.TESTING,
       effectTags = {OptionEffectTag.EXECUTION},
       help =
-          "Each test will be retried up to the specified number of times in case of any test"
-              + " failure. Tests that required more than one attempt to pass are marked as 'FLAKY'"
+          "Sets how many attempts may be made for each test, including the first attempt."
+              + " Tests that required more than one serial attempt to pass are marked as 'FLAKY'"
               + " in the test summary. The value may be 'default', a single positive integer, or two"
               + " comma-separated integers (<stable>,<flaky>). If 'default', then only a single"
               + " test attempt will be made for regular tests and three for tests marked explicitly"
@@ -276,6 +277,40 @@ public abstract class ExecutionOptions extends OptionsBase {
               + " times. The most recently passed argument that matches takes precedence. If"
               + " nothing matches, behavior is as if 'default' above.")
   public abstract List<PerLabelOptions> getTestAttempts();
+
+  @Option(
+      name = "experimental_test_attempt_strategy",
+      defaultValue = "serial",
+      converter = TestAttemptStrategy.Converter.class,
+      documentationCategory = OptionDocumentationCategory.TESTING,
+      effectTags = {OptionEffectTag.LOADING_AND_ANALYSIS, OptionEffectTag.EXECUTION},
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
+      help =
+          "Whether a test's allowed attempts run serially (default) or concurrently. Parallel"
+              + " attempts stop after a pass per shard, and run without result caching. The attempt"
+              + " budget is still set by --flaky_test_attempts. Parallel mode requires"
+              + " --test_keep_going and is incompatible with exclusive or streamed test output."
+              + " Coverage, exclusive targets, and explicit --runs_per_test repeats stay serial"
+              + " with respect to retries.")
+  public abstract TestAttemptStrategy getTestAttemptStrategy();
+
+  /** Returns whether the current execution options allow concurrent attempts. */
+  public final boolean allowsParallelTestAttempts() {
+    return getTestKeepGoing()
+        && !getTestStrategy().equals("exclusive")
+        && getTestOutput() != TestOutputFormat.STREAMED;
+  }
+
+  public enum TestAttemptStrategy {
+    SERIAL,
+    PARALLEL;
+
+    public static final class Converter extends EnumConverter<TestAttemptStrategy> {
+      public Converter() {
+        super(TestAttemptStrategy.class, "test attempt strategy");
+      }
+    }
+  }
 
   @Option(
       name = "test_tmpdir",

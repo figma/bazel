@@ -39,6 +39,7 @@ import com.google.devtools.build.lib.analysis.ConfiguredRuleClassProvider;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.analysis.test.CoverageReportActionFactory;
+import com.google.devtools.build.lib.analysis.test.TestConfiguration.TestOptions;
 import com.google.devtools.build.lib.bugreport.BugReport;
 import com.google.devtools.build.lib.bugreport.BugReporter;
 import com.google.devtools.build.lib.bugreport.Crash;
@@ -57,6 +58,8 @@ import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.events.OutputFilter;
 import com.google.devtools.build.lib.exec.BinTools;
+import com.google.devtools.build.lib.exec.ExecutionOptions;
+import com.google.devtools.build.lib.exec.ExecutionOptions.TestAttemptStrategy;
 import com.google.devtools.build.lib.packages.Package.Builder.PackageSettings;
 import com.google.devtools.build.lib.packages.PackageFactory;
 import com.google.devtools.build.lib.packages.PackageLoadingListener;
@@ -960,8 +963,20 @@ public final class BlazeRuntime implements BugReport.BlazeRuntimeInterface {
 
   /** Creates a BuildOptions class for the given options taken from an {@link OptionsProvider}. */
   public BuildOptions createBuildOptions(OptionsProvider optionsProvider) {
-    return BuildOptions.of(
-        ruleClassProvider.getFragmentRegistry().getOptionsClasses(), optionsProvider);
+    BuildOptions buildOptions =
+        BuildOptions.of(
+            ruleClassProvider.getFragmentRegistry().getOptionsClasses(), optionsProvider);
+    ExecutionOptions executionOptions = optionsProvider.getOptions(ExecutionOptions.class);
+    if (executionOptions == null
+        || executionOptions.getTestAttemptStrategy() != TestAttemptStrategy.PARALLEL
+        || !executionOptions.allowsParallelTestAttempts()
+        || !buildOptions.contains(TestOptions.class)) {
+      return buildOptions;
+    }
+    TestOptions testOptions = (TestOptions) buildOptions.get(TestOptions.class).clone();
+    testOptions.setParallelTestAttempts(true);
+    testOptions.setParallelTestAttemptBudgets(executionOptions.getTestAttempts());
+    return buildOptions.toBuilder().addFragmentOptions(testOptions).build();
   }
 
   /**

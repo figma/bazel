@@ -67,6 +67,7 @@ public final class TestProvider implements TransitiveInfoProvider {
     private final int runs;
     private final int shards;
     private final boolean runsDetectsFlakes;
+    private final boolean parallelTestAttempts;
     private final TestTimeout timeout;
     private final String testRuleClass;
     private final ImmutableList<Artifact.DerivedArtifact> testStatusArtifacts;
@@ -81,6 +82,7 @@ public final class TestProvider implements TransitiveInfoProvider {
         int runs,
         int shards,
         boolean runsDetectsFlakes,
+        boolean parallelTestAttempts,
         TestTimeout timeout,
         String testRuleClass,
         ImmutableList<Artifact.DerivedArtifact> testStatusArtifacts,
@@ -89,6 +91,7 @@ public final class TestProvider implements TransitiveInfoProvider {
       this.runs = runs;
       this.shards = shards;
       this.runsDetectsFlakes = runsDetectsFlakes;
+      this.parallelTestAttempts = parallelTestAttempts;
       this.timeout = timeout;
       this.testRuleClass = testRuleClass;
       this.testStatusArtifacts = testStatusArtifacts;
@@ -109,6 +112,11 @@ public final class TestProvider implements TransitiveInfoProvider {
     /** Returns true iff multiple runs per shard should be aggregated for flake detection. */
     public boolean runsDetectsFlakes() {
       return runsDetectsFlakes;
+    }
+
+    /** Returns whether test attempts for each shard are scheduled concurrently. */
+    public boolean parallelTestAttempts() {
+      return parallelTestAttempts;
     }
 
     /** Returns the timeout of this test. */

@@ -40,6 +40,7 @@ import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.SpawnInputs;
 import com.google.devtools.build.lib.actions.SpawnMetrics;
 import com.google.devtools.build.lib.actions.SpawnResult;
+import com.google.devtools.build.lib.actions.Spawns;
 import com.google.devtools.build.lib.actions.TestExecException;
 import com.google.devtools.build.lib.analysis.actions.SpawnAction;
 import com.google.devtools.build.lib.analysis.test.TestAttempt;
@@ -74,6 +75,8 @@ import java.io.OutputStream;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.BooleanSupplier;
+import javax.annotation.Nullable;
 
 /** Runs TestRunnerAction actions. */
 // TODO(bazel-team): add tests for this strategy.
@@ -317,7 +320,8 @@ public class StandaloneTestStrategy extends TestStrategy {
       TestRunnerAction testAction,
       Spawn spawn,
       ActionExecutionContext actionExecutionContext,
-      Path execRoot)
+      Path execRoot,
+      @Nullable BooleanSupplier cancelledBySibling)
       throws ExecException, IOException, InterruptedException {
     ResolvedPaths resolvedPaths = testAction.resolve(execRoot);
     Path out = actionExecutionContext.getInputPath(testAction.getTestLog());
@@ -341,7 +345,8 @@ public class StandaloneTestStrategy extends TestStrategy {
         resolvedPaths,
         testOutErr,
         streamed,
-        startTimeMillis);
+        startTimeMillis,
+        cancelledBySibling);
   }
 
   private static void appendCoverageLog(FileOutErr coverageOutErr, FileOutErr outErr)
@@ -589,9 +594,11 @@ public class StandaloneTestStrategy extends TestStrategy {
     }
 
     @Override
-    public TestAttemptResult execute() throws InterruptedException, IOException, ExecException {
+    public TestAttemptResult execute(@Nullable BooleanSupplier cancelledBySibling)
+        throws InterruptedException, IOException, ExecException {
       prepareFileSystem(testAction, execRoot, tmpDir, actionExecutionContext);
-      return beginTestAttempt(testAction, spawn, actionExecutionContext, execRoot);
+      return beginTestAttempt(
+          testAction, spawn, actionExecutionContext, execRoot, cancelledBySibling);
     }
 
     @Override
@@ -656,7 +663,8 @@ public class StandaloneTestStrategy extends TestStrategy {
       ResolvedPaths resolvedPaths,
       FileOutErr fileOutErr,
       Closeable streamed,
-      long startTimeMillis)
+      long startTimeMillis,
+      @Nullable BooleanSupplier cancelledBySibling)
       throws InterruptedException, ExecException, IOException {
 
     ImmutableList<SpawnResult> spawnResults;
@@ -672,7 +680,10 @@ public class StandaloneTestStrategy extends TestStrategy {
     // The TestResult proto is always constructed from a TestResultData instance, either one
     // that is created right here, or one that is read back from disk.
     TestResultData.Builder testResultDataBuilder;
-    try {
+    try (var scope =
+        cancelledBySibling == null
+            ? null
+            : Spawns.trackHedgedTestSpawn(spawn, cancelledBySibling)) {
       spawnResults = resolver.exec(spawn, actionExecutionContext.withFileOutErr(fileOutErr));
       testResultDataBuilder = TestResultData.newBuilder();
       testResultDataBuilder.setCachable(true).setTestPassed(true).setStatus(BlazeTestStatus.PASSED);

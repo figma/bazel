@@ -14,6 +14,9 @@
 
 package com.google.devtools.build.lib.remote;
 
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
+
 import build.bazel.remote.execution.v2.ExecuteRequest;
 import build.bazel.remote.execution.v2.ExecuteResponse;
 import build.bazel.remote.execution.v2.ExecutionGrpc;
@@ -22,6 +25,9 @@ import build.bazel.remote.execution.v2.RequestMetadata;
 import build.bazel.remote.execution.v2.ServerCapabilities;
 import build.bazel.remote.execution.v2.WaitExecutionRequest;
 import com.google.common.base.Preconditions;
+import com.google.common.flogger.GoogleLogger;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.devtools.build.lib.actions.Spawns;
 import com.google.devtools.build.lib.authandtls.CallCredentialsProvider;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
 import com.google.devtools.build.lib.profiler.Profiler;
@@ -32,21 +38,45 @@ import com.google.devtools.build.lib.remote.common.RemoteActionExecutionContext;
 import com.google.devtools.build.lib.remote.common.RemoteExecutionClient;
 import com.google.devtools.build.lib.remote.util.TracingMetadataUtils;
 import com.google.devtools.build.lib.remote.util.Utils;
+import com.google.longrunning.CancelOperationRequest;
 import com.google.longrunning.Operation;
+import com.google.protobuf.Empty;
 import com.google.rpc.Status;
+import io.grpc.CallOptions;
 import io.grpc.Channel;
+import io.grpc.ClientInterceptors;
+import io.grpc.Context;
+import io.grpc.Deadline;
+import io.grpc.MethodDescriptor;
 import io.grpc.Status.Code;
 import io.grpc.StatusRuntimeException;
+import io.grpc.protobuf.ProtoUtils;
+import io.grpc.stub.ClientCalls;
 import java.io.IOException;
 import java.util.Iterator;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import javax.annotation.Nullable;
 
 /** A remote work executor that uses gRPC for communicating the work, inputs and outputs. */
 @ThreadSafe
 class GrpcRemoteExecutor implements RemoteExecutionClient {
+  private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
+
+  // The local longrunning Java dependency contains the messages, but not the gRPC service stub.
+  private static final MethodDescriptor<CancelOperationRequest, Empty> CANCEL_OPERATION =
+      MethodDescriptor.<CancelOperationRequest, Empty>newBuilder()
+          .setType(MethodDescriptor.MethodType.UNARY)
+          .setFullMethodName(
+              MethodDescriptor.generateFullMethodName(
+                  "google.longrunning.Operations", "CancelOperation"))
+          .setRequestMarshaller(ProtoUtils.marshaller(CancelOperationRequest.getDefaultInstance()))
+          .setResponseMarshaller(ProtoUtils.marshaller(Empty.getDefaultInstance()))
+          .build();
 
   private final ReferenceCountedChannel channel;
   private final CallCredentialsProvider callCredentialsProvider;
@@ -146,6 +176,12 @@ class GrpcRemoteExecutor implements RemoteExecutionClient {
         new AtomicReference<>(Operation.getDefaultInstance());
     final AtomicBoolean waitExecution =
         new AtomicBoolean(false); // Whether we should call WaitExecution.
+    // Only uncached test bodies scoped by the parallel test runner are eligible for cancellation.
+    var spawn = context.getSpawn();
+    BooleanSupplier cancelledBySibling =
+        spawn != null && !Spawns.mayBeCachedRemotely(spawn)
+            ? Spawns.getHedgedTestSpawnCancellation(spawn)
+            : null;
     try {
       return Utils.refreshIfUnauthenticated(
           () ->
@@ -159,6 +195,9 @@ class GrpcRemoteExecutor implements RemoteExecutionClient {
                     // than a connection timeout. This is not an error condition and is thus handled
                     // outside of the retrier.
                     while (true) {
+                      if (cancelledBySibling != null && cancelledBySibling.getAsBoolean()) {
+                        throw new InterruptedException();
+                      }
                       Optional<ExecuteResponse> response =
                           channel.withChannelBlocking(
                               channel ->
@@ -176,8 +215,68 @@ class GrpcRemoteExecutor implements RemoteExecutionClient {
                     }
                   }),
           callCredentialsProvider);
-    } catch (StatusRuntimeException e) {
-      throw new IOException(e);
+    } catch (IOException | InterruptedException | StatusRuntimeException e) {
+      if (cancelledBySibling != null && cancelledBySibling.getAsBoolean()) {
+        // WaitExecution is only set while the known operation is live, not once it is lost or done.
+        // Send cancellation outside the streaming handler so it can acquire its own pool permit.
+        if (waitExecution.get()) {
+          cancelHedgedOperation(context.getRequestMetadata(), operation.get());
+        }
+        throw e instanceof InterruptedException interrupted
+            ? interrupted
+            : new InterruptedException();
+      }
+      if (e instanceof StatusRuntimeException) {
+        throw new IOException(e);
+      }
+      throw e;
+    }
+  }
+
+  private void cancelHedgedOperation(RequestMetadata metadata, Operation operation) {
+    if (operation.getName().isEmpty() || operation.getDone()) {
+      return;
+    }
+
+    // Include pool acquisition in the deadline; a losing attempt may arrive here interrupted.
+    Deadline deadline = Deadline.after(2, SECONDS);
+    boolean wasInterrupted = Thread.interrupted();
+    ListenableFuture<Empty> cancel = null;
+    try {
+      cancel =
+          channel.withChannelFuture(ch -> sendCancelOperation(ch, metadata, operation, deadline));
+      cancel.get(deadline.timeRemaining(NANOSECONDS), NANOSECONDS);
+    } catch (InterruptedException e) {
+      wasInterrupted = true;
+    } catch (ExecutionException | RuntimeException | TimeoutException e) {
+      // Cancellation is best effort and some servers may not implement it.
+      logger.atFine().withCause(e).log("Could not cancel remote operation %s", operation.getName());
+    } finally {
+      if (cancel != null && !cancel.isDone()) {
+        cancel.cancel(true);
+      }
+      if (wasInterrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
+  }
+
+  private ListenableFuture<Empty> sendCancelOperation(
+      Channel channel, RequestMetadata metadata, Operation operation, Deadline deadline) {
+    Context previous = Context.ROOT.attach();
+    try {
+      Channel traced =
+          ClientInterceptors.intercept(
+              channel, TracingMetadataUtils.attachMetadataInterceptor(metadata));
+      CallOptions options =
+          CallOptions.DEFAULT
+              .withCallCredentials(callCredentialsProvider.getCallCredentials())
+              .withDeadline(deadline);
+      return ClientCalls.futureUnaryCall(
+          traced.newCall(CANCEL_OPERATION, options),
+          CancelOperationRequest.newBuilder().setName(operation.getName()).build());
+    } finally {
+      Context.ROOT.detach(previous);
     }
   }
 

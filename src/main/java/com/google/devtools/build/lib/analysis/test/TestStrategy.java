@@ -21,7 +21,6 @@ import com.google.common.base.Verify;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
-import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.devtools.build.lib.actions.ActionExecutionContext;
 import com.google.devtools.build.lib.actions.ActionOwner;
@@ -29,12 +28,10 @@ import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.CommandLineExpansionException;
 import com.google.devtools.build.lib.actions.ExecException;
 import com.google.devtools.build.lib.actions.UserExecException;
-import com.google.devtools.build.lib.analysis.config.PerLabelOptions;
 import com.google.devtools.build.lib.analysis.config.RunUnder;
 import com.google.devtools.build.lib.analysis.config.RunUnder.CommandRunUnder;
 import com.google.devtools.build.lib.analysis.config.RunUnder.LabelRunUnder;
 import com.google.devtools.build.lib.analysis.test.TestRunnerAction.ResolvedPaths;
-import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.EventKind;
 import com.google.devtools.build.lib.exec.ExecutionOptions;
@@ -62,29 +59,30 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
 
 /** A strategy for executing a {@link TestRunnerAction}. */
 public abstract class TestStrategy implements TestActionContext {
   private static class AttemptGroupImpl implements AttemptGroup {
-    private boolean cancelled;
-    private final Set<Thread> runningThreads;
-
-    private AttemptGroupImpl() {
-      cancelled = false;
-      runningThreads = new HashSet<>();
+    private enum State {
+      RUNNING,
+      FINALIZING,
+      CANCELLED
     }
+
+    // The same monitor guards both cancellation and the transition to terminal finalization.
+    private final Map<Thread, State> attempts = new HashMap<>();
+    private boolean cancelled;
 
     @Override
     public synchronized void register() throws InterruptedException {
-      Verify.verify(runningThreads.add(Thread.currentThread()));
-
+      State previous =
+          attempts.putIfAbsent(Thread.currentThread(), cancelled ? State.CANCELLED : State.RUNNING);
+      Verify.verify(previous == null);
       if (cancelled) {
         throw new InterruptedException();
       }
@@ -92,7 +90,23 @@ public abstract class TestStrategy implements TestActionContext {
 
     @Override
     public synchronized void unregister() {
-      Verify.verify(runningThreads.remove(Thread.currentThread()));
+      Verify.verify(attempts.remove(Thread.currentThread()) != null);
+    }
+
+    @Override
+    public synchronized void beginFinalization() throws InterruptedException {
+      Thread current = Thread.currentThread();
+      State state = attempts.get(current);
+      if (Thread.interrupted() || state == State.CANCELLED) {
+        throw new InterruptedException();
+      }
+      Verify.verify(state == State.RUNNING);
+      attempts.put(current, State.FINALIZING);
+    }
+
+    @Override
+    public synchronized boolean currentAttemptCancelled() {
+      return attempts.get(Thread.currentThread()) == State.CANCELLED;
     }
 
     @Override
@@ -108,9 +122,10 @@ public abstract class TestStrategy implements TestActionContext {
 
       cancelled = true;
 
-      for (Thread thread : runningThreads) {
-        if (thread != Thread.currentThread()) {
-          thread.interrupt();
+      for (var entry : attempts.entrySet()) {
+        if (entry.getKey() != Thread.currentThread() && entry.getValue() == State.RUNNING) {
+          entry.setValue(State.CANCELLED);
+          entry.getKey().interrupt();
         }
       }
     }
@@ -281,24 +296,9 @@ public abstract class TestStrategy implements TestActionContext {
    */
   @VisibleForTesting /* protected */
   public int getTestAttempts(TestRunnerAction action) {
-    Label testLabel = action.getOwner().getLabel();
-    FlakyTestAttempts attempts = getFlakyTestAttemptsForLabel(executionOptions, testLabel);
-    return attempts.getAttempts(action.getTestProperties().isFlaky());
-  }
-
-  @VisibleForTesting
-  static FlakyTestAttempts getFlakyTestAttemptsForLabel(ExecutionOptions options, Label label) {
-    // Check from the last provided, so that the last option provided takes precedence.
-    for (PerLabelOptions perLabelAttempts : Lists.reverse(options.getTestAttempts())) {
-      if (perLabelAttempts.isIncluded(label)) {
-        try {
-          return FlakyTestAttempts.parse(Iterables.getOnlyElement(perLabelAttempts.getOptions()));
-        } catch (com.google.devtools.common.options.OptionsParsingException e) {
-          throw new IllegalStateException("Invalid --flaky_test_attempts value", e);
-        }
-      }
-    }
-    return FlakyTestAttempts.DEFAULT;
+    return FlakyTestAttempts.forLabel(
+            executionOptions.getTestAttempts(), action.getOwner().getLabel())
+        .getAttempts(action.getTestProperties().isFlaky());
   }
 
   /*
