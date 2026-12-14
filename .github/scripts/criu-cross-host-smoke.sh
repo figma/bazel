@@ -91,14 +91,16 @@ def _probe_impl(ctx):
 probe = rule(implementation = _probe_impl, attrs = {"value": attr.string()})
 EOF
   printf 'load(":probe.bzl", "probe")\nprobe(name = "probe", value = "before")\n' >BUILD.bazel
-  build_probe before 2>&1 | tee "$logs/build-before.log"
 
-  # Give the freshly provisioned consumer a lower clock even with setup time.
+  # The consumer clock must precede the JVM's startup, not just its checkpoint.
   local uptime
   uptime=$(monotonic_seconds)
   if ((uptime < 210)); then
     sleep "$((210 - uptime))"
   fi
+  monotonic_seconds >"$bundle/server-start-clock"
+  build_probe before 2>&1 | tee "$logs/build-before.log"
+
   host_compatibility >"$bundle/host"
   cat /proc/sys/kernel/random/boot_id >"$bundle/boot-id"
   monotonic_seconds >"$bundle/checkpoint-clock"
@@ -126,12 +128,14 @@ consume() {
   printf '%s  %s\n' "$CANDIDATE_SHA256" "$root/bin/bazel" | sha256sum --check --strict
   cd "$root/workspace"
 
-  local producer_clock consumer_clock restored_pid reported_pid
+  local server_start_clock producer_clock consumer_clock restored_pid reported_pid
+  server_start_clock=$(cat "$bundle/server-start-clock")
   producer_clock=$(cat "$bundle/checkpoint-clock")
   consumer_clock=$(monotonic_seconds)
-  printf 'Producer monotonic time %ss, consumer %ss\n' "$producer_clock" "$consumer_clock"
-  if ((consumer_clock + 10 >= producer_clock)); then
-    echo 'Consumer clock is not far enough behind producer to exercise the regression' >&2
+  printf 'Monotonic time: JVM startup %ss, checkpoint %ss, consumer %ss\n' \
+    "$server_start_clock" "$producer_clock" "$consumer_clock"
+  if ((consumer_clock + 10 >= server_start_clock)); then
+    echo 'Consumer clock must be at least 10 seconds behind producer JVM startup' >&2
     return 1
   fi
 
