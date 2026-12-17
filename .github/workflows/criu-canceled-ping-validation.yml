@@ -1,0 +1,117 @@
+name: CRIU canceled ping validation
+
+on:
+  push:
+    branches: [nparikh/criu-retry-canceled-ping-validation]
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_SOURCE_SHA: 0079cb5bd904bfe9559a72c085607044be2a6ce7
+  SMOKE_SOURCE_SHA: 46aef43e97decb03d291209b33e23ec87063d4a2
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    outputs:
+      sha256: ${{ steps.candidate.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ env.CANDIDATE_SOURCE_SHA }}
+          persist-credentials: false
+      - name: Test the canceled RPC and build the Linux candidate
+        id: candidate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SOURCE_SHA"
+          mkdir -p reports dist
+          docker run --rm -i \
+            -v "$PWD":/workspace -w /workspace \
+            -e CANDIDATE_SOURCE_SHA -e USE_BAZEL_VERSION=10.0.0rc4 \
+            ubuntu:20.04 bash -euo pipefail -s <<'BASH'
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y build-essential lld python3 zip unzip curl ca-certificates git
+          git config --global --add safe.directory /workspace
+          curl -fsSL -o /usr/local/bin/bazel \
+            https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64
+          chmod +x /usr/local/bin/bazel
+          flags=(--incompatible_strict_action_env=true --linkopt=-fuse-ld=lld --spawn_strategy=local)
+          bazel test "${flags[@]}" --test_output=all //src/test/cpp:blaze_criu_client_test \
+            2>&1 | tee reports/ping-tests.log
+          cp bazel-testlogs/src/test/cpp/blaze_criu_client_test/test.xml reports/ping-tests.xml
+          bazel build "${flags[@]}" --embed_label=10.0.0-figma9-criu-ping-retry //src:bazel \
+            2>&1 | tee reports/candidate-build.log
+          git diff --exit-code -- . ':(exclude)MODULE.bazel.lock'
+          cp bazel-bin/src/bazel dist/bazel-criu-profiler-linux-x86_64
+          printf "%s\n" "$CANDIDATE_SOURCE_SHA" > dist/SOURCE_SHA
+          BASH
+          echo "sha256=$(sha256sum dist/bazel-criu-profiler-linux-x86_64 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: candidate-test-logs
+          path: reports/
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: linux-candidate
+          path: dist/
+          if-no-files-found: error
+
+  produce:
+    name: Capture the candidate JVM
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CANDIDATE_SHA256: ${{ needs.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ env.SMOKE_SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: linux-candidate
+          path: ${{ runner.temp }}/criu-candidate
+      - run: bash .github/scripts/criu-cross-host-smoke.sh prepare
+      - run: bash .github/scripts/criu-cross-host-smoke.sh produce
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: checkpoint-image
+          path: ${{ runner.temp }}/criu-smoke-bundle
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: producer-logs
+          path: ${{ runner.temp }}/criu-smoke-logs
+
+  consume:
+    name: Restore and build on the same JVM
+    needs: [build, produce]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      CANDIDATE_SHA256: ${{ needs.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ env.SMOKE_SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: checkpoint-image
+          path: ${{ runner.temp }}/criu-smoke-bundle
+      - run: bash .github/scripts/criu-cross-host-smoke.sh prepare
+      - run: bash .github/scripts/criu-cross-host-smoke.sh consume
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: consumer-logs
+          path: ${{ runner.temp }}/criu-smoke-logs
