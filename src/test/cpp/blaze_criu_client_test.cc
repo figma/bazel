@@ -108,6 +108,32 @@ class CheckpointClientTest : public ::testing::Test,
     return grpc::Status::OK;
   }
 
+  grpc::Status Ping(grpc::ServerContext*,
+                    const command_server::PingRequest* request,
+                    command_server::PingResponse* response) override {
+    EXPECT_EQ(request->cookie(), "request");
+    if (++ping_calls_ <= ping_failures_) {
+      return grpc::Status(grpc::CANCELLED,
+                          "Received RST_STREAM with error code 8");
+    }
+    response->set_cookie("response");
+    return grpc::Status::OK;
+  }
+
+  grpc::Status CallPing(bool retry_cancelled_ping) {
+    command_server::PingRequest request;
+    request.set_cookie("request");
+    command_server::PingResponse response;
+    const auto deadline = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC),
+                                      gpr_time_from_seconds(3, GPR_TIMESPAN));
+    grpc::Status status =
+        PingServer(*client_, request, &response, deadline, retry_cancelled_ping);
+    if (status.ok()) {
+      EXPECT_EQ(response.cookie(), "response");
+    }
+    return status;
+  }
+
   void ReleaseWork() {
     std::lock_guard<std::mutex> lock(mutex_);
     allow_ready_ = true;
@@ -150,8 +176,28 @@ class CheckpointClientTest : public ::testing::Test,
   bool allow_ready_ = false;
   bool released_ = false;
   bool reject_ = false;
+  std::atomic<int> ping_calls_{0};
+  std::atomic<int> ping_failures_{0};
 };
 int CheckpointClientTest::sequence_ = 0;
+
+TEST_F(CheckpointClientTest, RetriesCancelledPingOnlyAfterRestore) {
+  ping_failures_ = 1;
+  EXPECT_EQ(CallPing(/*retry_cancelled_ping=*/false).error_code(),
+            grpc::CANCELLED);
+  EXPECT_EQ(ping_calls_.load(), 1);
+
+  ping_calls_ = 0;
+  EXPECT_TRUE(CallPing(/*retry_cancelled_ping=*/true).ok());
+  EXPECT_EQ(ping_calls_.load(), 2);
+}
+
+TEST_F(CheckpointClientTest, GivesUpAfterOneCancelledPingRetry) {
+  ping_failures_ = 2;
+  EXPECT_EQ(CallPing(/*retry_cancelled_ping=*/true).error_code(),
+            grpc::CANCELLED);
+  EXPECT_EQ(ping_calls_.load(), 2);
+}
 
 TEST_F(CheckpointClientTest, WaitsForActiveWorkAndIgnoresStaleSentinel) {
   blaze_util::WriteFile("old-request",

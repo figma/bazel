@@ -228,7 +228,7 @@ class BlazeServer final {
   // Connect to the server. Returns if the connection was successful. Only
   // call this when this object is in disconnected state. If it returns true,
   // this object will be in connected state.
-  bool Connect();
+  bool Connect(bool retry_cancelled_ping = false);
   const string& ConnectError() const { return connect_error_; }
 
   // Send the command line to the server and forward whatever it says to stdout
@@ -288,7 +288,7 @@ class BlazeServer final {
   std::unique_ptr<blaze_util::IPipe> pipe_;
 
   void ReleaseLocks();
-  bool TryConnect(CommandServer::Stub *client);
+  bool TryConnect(CommandServer::Stub *client, bool retry_cancelled_ping);
   void CancelThread();
   void SendAction(CancelThreadAction action);
   void SendCancelMessage();
@@ -1045,7 +1045,7 @@ static void StartServerAndConnect(
       CriuCheckpointExists(startup_options.output_base, install_md5,
                            server_exe_args)) {
     if (CriuRestore(startup_options.output_base)) {
-      if (server->Connect()) return;
+      if (server->Connect(/*retry_cancelled_ping=*/true)) return;
       BAZEL_LOG(USER) << "criu: restored server is unreachable: "
                       << server->ConnectError();
       KillNamespacedServer(server_dir);
@@ -1954,17 +1954,17 @@ static gpr_timespec DeadlineFromNow(int64_t seconds) {
                       gpr_time_from_seconds(seconds, GPR_TIMESPAN));
 }
 
-bool BlazeServer::TryConnect(CommandServer::Stub *client) {
-  grpc::ClientContext context;
-  context.set_deadline(DeadlineFromNow(connect_timeout_secs_));
-
+bool BlazeServer::TryConnect(CommandServer::Stub *client,
+                             bool retry_cancelled_ping) {
   command_server::PingRequest request;
   command_server::PingResponse response;
   request.set_cookie(request_cookie_);
 
   BAZEL_LOG(INFO) << "Trying to connect to server (timeout: "
                   << connect_timeout_secs_ << " secs)...";
-  grpc::Status status = client->Ping(&context, request, &response);
+  grpc::Status status = PingServer(*client, request, &response,
+                                  DeadlineFromNow(connect_timeout_secs_),
+                                  retry_cancelled_ping);
 
   if (!status.ok()) {
     connect_error_ = "gRPC ping failed (" +
@@ -1982,7 +1982,7 @@ bool BlazeServer::TryConnect(CommandServer::Stub *client) {
   return true;
 }
 
-bool BlazeServer::Connect() {
+bool BlazeServer::Connect(bool retry_cancelled_ping) {
   assert(!Connected());
   connect_error_.clear();
 
@@ -2037,7 +2037,7 @@ bool BlazeServer::Connect() {
       port, grpc::InsecureChannelCredentials(), channel_args));
   std::unique_ptr<CommandServer::Stub> client(CommandServer::NewStub(channel));
 
-  if (!TryConnect(client.get())) {
+  if (!TryConnect(client.get(), retry_cancelled_ping)) {
     return false;
   }
 
