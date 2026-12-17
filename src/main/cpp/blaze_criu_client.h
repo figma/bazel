@@ -14,6 +14,8 @@
 #ifndef BAZEL_SRC_MAIN_CPP_BLAZE_CRIU_CLIENT_H_
 #define BAZEL_SRC_MAIN_CPP_BLAZE_CRIU_CLIENT_H_
 
+#include <grpc/support/time.h>
+
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -23,6 +25,13 @@
 #include "src/main/protobuf/command_server.grpc.pb.h"
 
 namespace blaze {
+
+// A restored server can cancel its first stream. Retry that status once
+// within the original connection deadline before giving up on the JVM.
+grpc::Status PingServer(command_server::CommandServer::StubInterface& client,
+                        const command_server::PingRequest& request,
+                        command_server::PingResponse* response,
+                        gpr_timespec deadline, bool retry_cancelled_ping);
 
 // Bounds both readiness and RPC cleanup; injectable short limits support tests
 // against an unresponsive server without waiting for production timeouts.

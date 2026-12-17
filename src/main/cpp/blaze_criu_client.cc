@@ -24,6 +24,30 @@
 #include "src/main/cpp/util/logging.h"
 
 namespace blaze {
+
+grpc::Status PingServer(command_server::CommandServer::StubInterface& client,
+                        const command_server::PingRequest& request,
+                        command_server::PingResponse* response,
+                        gpr_timespec deadline, bool retry_cancelled_ping) {
+  grpc::ClientContext context;
+  context.set_deadline(deadline);
+  grpc::Status status = client.Ping(&context, request, response);
+  if (!retry_cancelled_ping || status.error_code() != grpc::CANCELLED) {
+    return status;
+  }
+
+  BAZEL_LOG(USER) << "criu: retrying canceled ping to restored server";
+  grpc::ClientContext retry_context;
+  const auto retry_deadline =
+      gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC),
+                   gpr_time_from_seconds(1, GPR_TIMESPAN));
+  retry_context.set_deadline(gpr_time_cmp(deadline, retry_deadline) < 0
+                                 ? deadline
+                                 : retry_deadline);
+  response->Clear();
+  return client.Ping(&retry_context, request, response);
+}
+
 namespace {
 
 struct CheckpointRpc {
